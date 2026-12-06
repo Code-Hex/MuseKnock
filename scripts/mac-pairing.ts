@@ -14,7 +14,7 @@ const event = z.union([
   }),
   z.object({ directAdvertising: z.string().regex(/^MuseGadget[A-F0-9]{6}$/) }),
   z.object({ verified: z.literal(true) }),
-  z.object({ progress: z.enum(['subscribed', 'identity', 'scan', 'handshake', 'reconnect', 'network']) }),
+  z.object({ progress: z.enum(['subscribed', 'identity', 'scan', 'handshake', 'reconnect', 'network', 'unrecognized']) }),
   z.object({ refreshToken: museDeviceSchema.shape.refreshToken }),
 ])
 
@@ -53,7 +53,9 @@ export async function pairMac(
       } else if ('verified' in message) {
         report('Phone verified. Disconnect the Bluetooth reader, then open Muse → Settings → Devices → Allow community devices → Add Device. Select the same gadget directly from the list. At the Wi-Fi list, select “Use current connection”.')
       } else if ('progress' in message) {
-        report('Bluetooth: ' + message.progress)
+        report(message.progress === 'unrecognized'
+          ? 'Mac could not match the connection to the selected iPhone. Check its Bluetooth address and system pairing. If macOS cannot resolve the bond, use the one-time code option (--no-direct).'
+          : 'Bluetooth: ' + message.progress)
       } else {
         if (saved) throw new Error('The Mac received a second pairing.')
         await save({ nodeId, sdkToken, refreshToken: message.refreshToken }, lifetime.signal)
@@ -63,7 +65,7 @@ export async function pairMac(
     }
     const [code] = await exited
     if (!saved || code !== 0) throw new Error(saved
-      ? 'Worker pairing was saved. The phone did not acknowledge completion.'
+      ? 'Worker pairing was saved, but the Mac could not finish sending the Bluetooth completion notification. Check the device in Muse before retrying.'
       : 'Bluetooth pairing did not complete. See the Mac message above.')
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT')

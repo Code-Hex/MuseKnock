@@ -20,10 +20,13 @@ Record authentication, expiry, generation checks and provisioning use the SDK.
 """
 import enum
 import hashlib
+import json
+from dataclasses import dataclass
 
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from musegadget.ble_framing import encode_chunks
 from musegadget.ble_setup import ProvisionFailed, SetupController
 from musegadget.pairing import (
     AUTH_COMMUNITY, BUTTON_CONFIRM_TIMEOUT_S, CLIENT_FINISHED_TIMEOUT_S,
@@ -141,11 +144,42 @@ class PressPairingSession(PairingSession):
             return True
 
 
-class PressSetupController(SetupController):
+@dataclass(frozen=True)
+class CompletionFragment:
+    data: bytes
+    generation: int
+    last: bool
+
+
+class MacSetupController(SetupController):
+    @property
+    def provisioning(self):
+        with self._state_lock:
+            return self._provisioning
+
+    def can_send_completion(self, generation):
+        return self._pairing.commit_provisioning(generation, lambda: True)
+
+    def send_status(self, status, generation=0):
+        if status != "auth_ok":
+            return super().send_status(status, generation)
+        with self._tx_lock:
+            envelope = self._pairing.encrypt_status(status, generation)
+            if envelope is None:
+                self._transport.disconnect(0)
+                return
+            payload = json.dumps(envelope, separators=(",", ":")).encode()
+            packets = encode_chunks(payload, self._transport.mtu())
+            self._transport.send_packets([
+                CompletionFragment(packet, generation, index == len(packets) - 1)
+                for index, packet in enumerate(packets)
+            ])
+
+
+class PressSetupController(MacSetupController):
     def __init__(self, *, request_press, **kwargs):
         super().__init__(**kwargs)
         self._request_press = request_press
-        self.saved = False
 
     def device_info(self):
         return {"type": "device_info", "node_id": self._identity.setup_node_id,
@@ -156,9 +190,6 @@ class PressSetupController(SetupController):
         self.send_status("error_wifi_unsupported")
 
     def _handle_provision(self, command):
-        if self.saved:
-            self.send_status("error_pairing_confirm_required")
-            return
         if any(command.get(key, "") != "" for key in ("ssid", "password")):
             self.send_status("error_wifi_unsupported")
             return
@@ -172,14 +203,12 @@ class PressSetupController(SetupController):
 
         try:
             self._provision(credentials, commit)
-            self.saved = True
             self.send_status("auth_ok", generation)
-            self._on_complete()
         except ProvisionFailed as error:
             self.send_status(error.status, generation)
         finally:
             with self._state_lock:
-                self._provisioning = self.saved
+                self._provisioning = False
 
     def _handle_client_finished(self, command):
         generation = self._pairing.handle_client_finished(command)

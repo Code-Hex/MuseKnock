@@ -18,15 +18,15 @@ import time
 
 import CoreBluetooth as CB
 import objc
-from Foundation import NSDate, NSObject, NSRunLoop
+from Foundation import NSBundle, NSDate, NSObject, NSRunLoop
 from musegadget.ble_framing import CHUNK_STAGGER_S, ChunkAssembler
-from musegadget.ble_setup import ProvisionFailed, SetupController
+from musegadget.ble_setup import ProvisionFailed
 from musegadget.identity import Identity
 from musegadget.network import is_online
 from musegadget.pairing import PairingSession
 
 from mgcommands import GadgetCommands
-from press_pairing import PressPairingSession, PressSetupController
+from press_pairing import CompletionFragment, MacSetupController, PressPairingSession, PressSetupController
 
 SERVICE = "7fdd3d1c-38ea-46cf-8b46-314ecf5f240c"
 RX = "4d593029-28a2-4a6e-a1f0-3c2d5e8f9b01"
@@ -38,9 +38,39 @@ def emit(**fields):
     print(json.dumps(fields), flush=True)
 
 
+def select_phone_address():
+    script = """set answer to display dialog "On the iPhone you want to pair, open Settings → General → About and copy the Bluetooth address. Enter all six pairs here, then open Muse on that iPhone." with title "Select your iPhone" default answer "" buttons {"Cancel", "Continue"} default button "Continue" giving up after 180
+        if gave up of answer then error number -128
+        return text returned of answer"""
+    result = subprocess.run(["/usr/bin/osascript", "-e", script], stdin=subprocess.DEVNULL,
+                            capture_output=True, text=True)
+    if result.returncode:
+        raise RuntimeError("iPhone selection was cancelled.")
+    address = result.stdout.strip().upper().replace("-", ":")
+    if not re.fullmatch(r"(?:[0-9A-F]{2}:){5}[0-9A-F]{2}", address):
+        raise RuntimeError("Enter the full Bluetooth address from Settings → General → About on your iPhone.")
+    bundle = NSBundle.bundleWithPath_("/System/Library/Frameworks/IOBluetooth.framework")
+    if not bundle or not bundle.load():
+        raise RuntimeError("macOS could not load IOBluetooth.")
+    return address
+
+
+def paired_device(address):
+    return objc.lookUpClass("IOBluetoothDevice").deviceWithAddressString_(address)
+
+
+def matches_bond(device, central):
+    # IOBluetooth exposes the CoreBluetooth peer on some macOS versions.
+    # Unresolved identities and unpaired addresses cannot authorize a subscriber.
+    if device is None or not device.isPaired():
+        return False
+    peripheral = getattr(device, "peripheral", lambda: None)()
+    return peripheral is not None and peripheral.identifier() == central.identifier()
+
+
 def confirm_phone(name):
     script = """on run argv
-        set msg to "Approve this Bluetooth pairing only if you just selected " & item 1 of argv & " in Muse on your iPhone. This allows the connected phone to receive your Gadget SDK token."
+        set msg to "Your selected iPhone is requesting access to " & item 1 of argv & " in Muse. Allow this iPhone to receive your Gadget SDK token?"
         set answer to display dialog msg with title "Pair MuseKnock" buttons {"Cancel", "Allow"} default button "Cancel" cancel button "Cancel" giving up after 60
         if gave up of answer or button returned of answer is not "Allow" then error number -128
     end run"""
@@ -59,7 +89,7 @@ class Network:
 
 class Radio(NSObject, protocols=[objc.protocolNamed("CBPeripheralManagerDelegate")]):
     @objc.python_method
-    def configure(self, node, sdk, direct=False):
+    def configure(self, node, sdk, direct=False, phone_address=None):
         suffix = re.fullmatch(r"homelink-([a-f0-9]{6})", node)
         if not suffix:
             raise ValueError("Unsupported Worker node ID")
@@ -69,6 +99,7 @@ class Radio(NSObject, protocols=[objc.protocolNamed("CBPeripheralManagerDelegate
         self.name = identity.ble_name
         self.central = None
         self.direct = direct
+        self.phone_address = phone_address
         self.commands = GadgetCommands() if direct else None
         self.publishing = set()
         self.approval = None
@@ -84,13 +115,13 @@ class Radio(NSObject, protocols=[objc.protocolNamed("CBPeripheralManagerDelegate
         self.packet_length = 20
         self.last_notification = b""
         session = PressPairingSession if direct else PairingSession
-        controller = PressSetupController if direct else SetupController
+        controller = PressSetupController if direct else MacSetupController
         options = {"request_press": self.request_press} if direct else {}
         self.controller = controller(
             pairing=session(node_id=node, device_id=identity.device_id,
                                    mac=identity.mac, firmware_version="1.0.0", sdk_token=sdk),
             identity=identity, version="1.0.0", transport=self, network=Network(),
-            provision=self.provision, on_complete=self.completed.set,
+            provision=self.provision,
             **options,
         )
 
@@ -182,6 +213,9 @@ class Radio(NSObject, protocols=[objc.protocolNamed("CBPeripheralManagerDelegate
         if self.stopped or characteristic.UUID() != self.tx.UUID():
             return
         peer_id = central.identifier()
+        if self.direct and (not self.phone_address or not matches_bond(paired_device(self.phone_address), central)):
+            emit(progress="unrecognized")
+            return
         if self.central is not None and self.central.identifier() != peer_id:
             return
         if (not self.direct or self.owner_id is not None) and self.owner_id != peer_id:
@@ -255,6 +289,8 @@ class Radio(NSObject, protocols=[objc.protocolNamed("CBPeripheralManagerDelegate
 
     @objc.python_method
     def inspect_discovery(self, packet):
+        if self.provisioning.is_set() or self.controller.provisioning:
+            return
         raw = self.discovery.feed(packet)
         if raw is None or len(raw) > 8192:
             return
@@ -315,10 +351,19 @@ class Radio(NSObject, protocols=[objc.protocolNamed("CBPeripheralManagerDelegate
             # Match the notification cadence of the upstream Linux transport.
             if now < self.next_notification_at:
                 return
+            fragment = self.pending
+            packet = fragment
+            if isinstance(fragment, CompletionFragment):
+                if not self.controller.can_send_completion(fragment.generation):
+                    self.stopped = "The pairing session expired before the completion notification was sent."
+                    return
+                packet = fragment.data
             if not self.manager.updateValue_forCharacteristic_onSubscribedCentrals_(
-                    self.pending, self.tx, [self.central]):
+                    packet, self.tx, [self.central]):
                 return
-            self.last_notification = self.pending
+            if isinstance(fragment, CompletionFragment) and fragment.last:
+                self.completed.set()
+            self.last_notification = packet
             self.pending = None
             self.next_notification_at = now + CHUNK_STAGGER_S
 
@@ -327,7 +372,9 @@ def run():
     logging.disable(logging.CRITICAL)  # Only the fixed IPC messages may leave this process.
     radio = Radio.alloc().init()
     config = json.loads(sys.stdin.readline())
-    radio.configure(config["nodeId"], config["sdkToken"], direct=config.get("direct") is True)
+    direct = config.get("direct") is True
+    radio.configure(config["nodeId"], config["sdkToken"], direct=direct,
+                    phone_address=select_phone_address() if direct else None)
     radio.manager = CB.CBPeripheralManager.alloc().initWithDelegate_queue_(radio, None)
     deadline = time.monotonic() + 600
     done_at = None
@@ -336,7 +383,7 @@ def run():
             with objc.autorelease_pool():
                 NSRunLoop.currentRunLoop().runUntilDate_(NSDate.dateWithTimeIntervalSinceNow_(0.025))
                 radio.flush()
-                if radio.completed.is_set() and not radio.pending and radio.outbox.empty():
+                if radio.completed.is_set():
                     done_at = done_at or time.monotonic()
                     if time.monotonic() - done_at > 0.75 or radio.stopped:
                         return

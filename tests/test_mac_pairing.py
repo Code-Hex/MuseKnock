@@ -35,6 +35,10 @@ class MacPairingTest(unittest.TestCase):
         self.manager = SimpleNamespace(isAdvertising=lambda: True, respondToRequest_withResult_=lambda _, s: self.status.append(s))
         self.phone = phone("selected phone")
         self.other = phone("other phone")
+        self.bond = SimpleNamespace(isPaired=lambda: True, peripheral=lambda: self.phone)
+        self.phone_address = "02:00:00:00:00:01"
+        self.enterContext(patch.dict(Radio.flush.__globals__, paired_device=lambda address:
+                                    self.bond if address == self.phone_address else None))
 
     def subscribe(self, central):
         self.radio.peripheralManager_central_didSubscribeToCharacteristic_(self.manager, central, self.radio.tx)
@@ -49,7 +53,7 @@ class MacPairingTest(unittest.TestCase):
         self.assertEqual(advertisements, [{CB.CBAdvertisementDataLocalNameKey: self.radio.name}])
 
     def test_direct_preserves_full_advertised_name_on_start_and_reconnect(self):
-        self.radio.configure("homelink-000001", "fixture-sdk", direct=True)
+        self.radio.configure("homelink-000001", "fixture-sdk", direct=True, phone_address=self.phone_address)
         advertisements = []
         manager = SimpleNamespace(startAdvertising_=advertisements.append, isAdvertising=lambda: False)
         services = []
@@ -65,8 +69,29 @@ class MacPairingTest(unittest.TestCase):
         expected = {CB.CBAdvertisementDataLocalNameKey: self.radio.name}
         self.assertEqual(advertisements, [expected, expected])
 
+    def test_direct_accepts_only_the_bond_for_the_selected_iphone(self):
+        self.radio.configure("homelink-000001", "fixture-sdk", direct=True, phone_address=self.phone_address)
+        self.subscribe(self.other)
+        self.assertIsNone(self.radio.central)
+        self.assertEqual(self.write(self.other, self.radio.rx, b'{}'), CB.CBATTErrorInsufficientAuthorization)
+        self.subscribe(self.phone)
+        self.assertEqual(self.radio.central, self.phone)
+        self.disconnect(self.phone)
+        self.bond.isPaired = lambda: False
+        self.subscribe(self.phone)
+        self.assertIsNone(self.radio.central)
+
+    def test_direct_refuses_an_unresolved_bond(self):
+        for device in (None, SimpleNamespace(isPaired=lambda: True),
+                       SimpleNamespace(isPaired=lambda: True, peripheral=lambda: None)):
+            with self.subTest(device=device):
+                self.bond = device
+                self.radio.configure("homelink-000001", "fixture-sdk", direct=True, phone_address=self.phone_address)
+                self.subscribe(self.phone)
+                self.assertIsNone(self.radio.central)
+
     def test_mgcommands_discovery_and_status_are_independent_of_link_setup(self):
-        self.radio.configure("homelink-000001", "fixture-sdk", direct=True)
+        self.radio.configure("homelink-000001", "fixture-sdk", direct=True, phone_address=self.phone_address)
         services = {}
         self.manager.state = lambda: CB.CBManagerStatePoweredOn
         self.manager.addService_ = lambda service: services.update({service.UUID().UUIDString(): service})
@@ -137,7 +162,7 @@ class MacPairingTest(unittest.TestCase):
         self.assertIsNone(self.radio.central)
         self.subscribe(self.phone)
         received = []
-        self.radio.controller = SimpleNamespace(handle_message=received.append)
+        self.radio.controller = SimpleNamespace(handle_message=received.append, provisioning=False)
         self.assertEqual(self.write(self.other, self.radio.rx, b'{}'), CB.CBATTErrorInsufficientAuthorization)
         self.assertEqual(self.write(self.phone, self.radio.rx, b'{"action":"get_device_info"}'), CB.CBATTErrorSuccess)
         self.assertEqual(received, [b'{"action":"get_device_info"}'])
@@ -153,7 +178,7 @@ class MacPairingTest(unittest.TestCase):
         self.assertEqual(characteristic.descriptors()[0].value(), "MuseKnock verification")
 
     def start_press_session(self):
-        self.radio.configure("homelink-000001", "fixture-sdk", direct=True)
+        self.radio.configure("homelink-000001", "fixture-sdk", direct=True, phone_address=self.phone_address)
         self.subscribe(self.phone)
         pairing = self.radio.controller._pairing
         self.assertEqual(pairing.device_info()["pairing_policy"], "confirm_press")
@@ -163,7 +188,8 @@ class MacPairingTest(unittest.TestCase):
         hello = {"action": "pairing_client_hello", "version": 5, "pairing_auth": "none",
                  "pairing_policy": "confirm_press", "mobile_pub": "BGsX0fLhLEJH-Lzm5WOkQPJ3A32BLeszoPShOUXYmMKWT-NC4v4af5uO5-tKfA-eFivOM1drMV7Oy7ZAaDe_UfU",
                  "mobile_nonce": "AAECAwQFBgcICQoLDA0ODw"}
-        self.radio.inspect_discovery(json.dumps(hello).encode())
+        self.hello = json.dumps(hello).encode()
+        self.radio.inspect_discovery(self.hello)
         assembler = module["ChunkAssembler"]()
         while not self.radio.outbox.empty():
             raw = assembler.feed(self.radio.outbox.get_nowait())
@@ -343,13 +369,10 @@ class MacPairingTest(unittest.TestCase):
     def test_direct_provision_waits_for_worker_ack_before_auth_ok(self):
         for reply, expected in (("saved\n", "auth_ok"), ("", "error_auth_failed")):
             with self.subTest(reply=reply):
-                self.radio.configure("homelink-000001", "fixture-sdk", direct=True)
-                self.subscribe(self.phone)
+                self.start_confirmed_session()
                 controller = self.radio.controller
                 self.assertEqual(controller.device_info().get("wifi"), "none")
                 pairing = controller._pairing
-                pairing._state = PairingState.READY
-                pairing._deadline = pairing._clock() + 60
                 waiting, release, answered = threading.Event(), threading.Event(), threading.Event()
                 responses = []
 
@@ -371,9 +394,76 @@ class MacPairingTest(unittest.TestCase):
                     self.assertTrue(waiting.wait(2))
                     self.assertEqual(json.loads(output.getvalue()), {"refreshToken": "fixture-refresh"})
                     self.assertEqual(responses, [])
+                    self.radio.inspect_discovery(self.hello)
+                    self.assertEqual(responses, [])
+                    self.assertEqual(pairing.state, PairingState.PROVISIONING)
                     release.set()
                     self.assertTrue(answered.wait(2))
                     self.assertEqual(responses, [expected])
+
+    def start_confirmed_session(self):
+        finished = self.start_press_session()
+        pairing = self.radio.controller._pairing
+        generation = pairing.handle_client_finished(json.loads(pairing.decrypt(finished)))
+        self.assertTrue(pairing.press(generation))
+        return pairing
+
+    def begin_final_notification(self):
+        pairing = self.start_confirmed_session()
+        self.radio.packet_length = 20
+        self.radio.provisioning.set()
+        self.radio.controller.send_status("auth_ok", pairing.mark_provisioning())
+        return pairing
+
+    def test_reset_session_cannot_queue_auth_ok(self):
+        pairing = self.start_confirmed_session()
+        generation = pairing.mark_provisioning()
+        pairing.reset()
+        self.radio.controller.send_status("auth_ok", generation)
+        self.assertTrue(self.radio.outbox.empty())
+        self.assertFalse(self.radio.completed.is_set())
+        self.assertIsNotNone(self.radio.stopped)
+
+    def test_saved_worker_needs_last_notification_accepted_by_bluetooth(self):
+        self.begin_final_notification()
+        accept = [False]
+        sent = []
+        def submit(packet, _, peers):
+            if accept[0]:
+                sent.append((packet, peers))
+            return accept[0]
+
+        self.radio.manager = SimpleNamespace(updateValue_forCharacteristic_onSubscribedCentrals_=submit)
+        self.radio.flush()
+        self.assertFalse(self.radio.completed.is_set())
+        accept[0] = True
+        assembler = module["ChunkAssembler"]()
+        for _ in range(64):
+            self.radio.next_notification_at = 0
+            self.radio.flush()
+            packet, peers = sent[-1]
+            self.assertEqual(peers, [self.phone])
+            if assembler.feed(packet):
+                break
+            self.assertFalse(self.radio.completed.is_set())
+        self.assertTrue(self.radio.completed.is_set())
+        self.disconnect(self.phone)
+        self.assertTrue(self.radio.completed.is_set())
+
+    def test_disconnect_or_expiry_during_final_notification_is_not_success(self):
+        for reason in ("disconnect", "expire"):
+            with self.subTest(reason=reason):
+                pairing = self.begin_final_notification()
+                self.radio.manager = SimpleNamespace(updateValue_forCharacteristic_onSubscribedCentrals_=lambda *_: True)
+                self.radio.flush()
+                if reason == "disconnect":
+                    self.disconnect(self.phone)
+                else:
+                    pairing._deadline = pairing._clock() - 1
+                self.radio.next_notification_at = 0
+                self.radio.flush()
+                self.assertFalse(self.radio.completed.is_set())
+                self.assertIsNotNone(self.radio.stopped)
 
     def test_disconnected_session_never_releases_credentials(self):
         self.radio.stopped = "disconnected"
