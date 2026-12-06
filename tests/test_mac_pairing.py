@@ -103,6 +103,68 @@ class MacPairingTest(unittest.TestCase):
             self.assertFalse(network.is_online())
             self.assertTrue(network.is_online())
 
+    def test_notifications_are_spaced_like_the_upstream_linux_transport(self):
+        sent = []
+        now = [0.0]
+        self.radio.central = self.phone
+        self.radio.manager = SimpleNamespace(
+            updateValue_forCharacteristic_onSubscribedCentrals_=
+            lambda packet, characteristic, centrals: sent.append(packet) or True)
+        self.radio.send_packets([b"first", b"second", b"third"])
+
+        with patch.object(module["time"], "monotonic", side_effect=lambda: now[0]):
+            for instant, expected in ((0.0, [b"first"]),
+                                      (0.049, [b"first"]),
+                                      (0.05, [b"first", b"second"]),
+                                      (0.099, [b"first", b"second"]),
+                                      (0.10, [b"first", b"second", b"third"])):
+                now[0] = instant
+                self.radio.flush()
+                self.assertEqual(sent, expected)
+
+    def test_failed_notification_retries_without_losing_or_reordering_packets(self):
+        attempts = []
+        outcomes = iter([False, True, True])
+        now = [0.0]
+        self.radio.central = self.phone
+
+        def update(packet, characteristic, centrals):
+            attempts.append(packet)
+            return next(outcomes)
+
+        self.radio.manager = SimpleNamespace(updateValue_forCharacteristic_onSubscribedCentrals_=update)
+        self.radio.send_packets([b"first", b"second"])
+        with patch.object(module["time"], "monotonic", side_effect=lambda: now[0]):
+            self.radio.flush()
+            self.radio.flush()
+            now[0] = 0.05
+            self.radio.flush()
+        self.assertEqual(attempts, [b"first", b"first", b"second"])
+
+    def test_device_info_response_reassembles_after_paced_notifications(self):
+        sent = []
+        now = [0.0]
+        self.radio.central = self.phone
+        self.radio.controller._network = SimpleNamespace(is_online=lambda: True)
+        self.radio.manager = SimpleNamespace(
+            updateValue_forCharacteristic_onSubscribedCentrals_=
+            lambda packet, characteristic, centrals: sent.append(packet) or True)
+        with contextlib.redirect_stdout(io.StringIO()), patch.object(
+                module["time"], "monotonic", side_effect=lambda: now[0]):
+            self.radio.inspect_discovery(b'{"action":"get_device_info"}')
+            while self.radio.pending is not None or not self.radio.outbox.empty():
+                self.radio.flush()
+                now[0] += 0.05
+
+        assembler = module["ChunkAssembler"]()
+        responses = [response for packet in sent if (response := assembler.feed(packet)) is not None]
+        self.assertGreater(len(sent), 1)
+        self.assertEqual(len(responses), 1)
+        info = json.loads(responses[0])
+        self.assertEqual(info["type"], "device_info")
+        self.assertEqual(info["node_id"], "homelink-000001")
+        self.assertEqual(info["model"], "hatch_link")
+
     def test_provision_releases_only_device_refresh_and_requires_worker_ack(self):
         creds = SimpleNamespace(refresh_token="fixture-refresh", access_token="fixture-access", username="fixture-user")
         self.write(self.phone, self.radio.verify_char, bytes.fromhex(self.displayed_code()))
