@@ -41,6 +41,16 @@ class MacPairingTest(unittest.TestCase):
         self.radio.peripheralManager_didAddService_error_(manager, object(), None)
         self.assertEqual(advertisements, [{CB.CBAdvertisementDataLocalNameKey: self.radio.name}])
 
+    def test_direct_preserves_full_advertised_name_on_start_and_reconnect(self):
+        self.radio.configure("homelink-000001", "fixture-sdk", direct=True)
+        advertisements = []
+        manager = SimpleNamespace(startAdvertising_=advertisements.append, isAdvertising=lambda: False)
+        self.radio.peripheralManager_didAddService_error_(manager, object(), None)
+        self.subscribe(self.phone)
+        self.radio.peripheralManager_central_didUnsubscribeFromCharacteristic_(manager, self.phone, self.radio.tx)
+        expected = {CB.CBAdvertisementDataLocalNameKey: self.radio.name}
+        self.assertEqual(advertisements, [expected, expected])
+
     def write(self, peer, characteristic, value):
         request = SimpleNamespace(central=lambda: peer, characteristic=lambda: characteristic,
                                   offset=lambda: 0, value=lambda: value)

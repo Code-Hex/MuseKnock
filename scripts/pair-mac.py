@@ -143,8 +143,11 @@ class Radio(NSObject, protocols=[objc.protocolNamed("CBPeripheralManagerDelegate
         if error:
             self.stopped = "macOS could not publish the Bluetooth service."
             return
-        # The 128-bit service is discoverable after connection. Including it in
-        # the advertisement can crowd out the name that Muse scans for.
+        self.advertise(manager)
+
+    @objc.python_method
+    def advertise(self, manager):
+        # Leave room for the full name Muse scans for. The service UUID is in GATT.
         manager.startAdvertising_({CB.CBAdvertisementDataLocalNameKey: self.name})
 
     def peripheralManagerDidStartAdvertising_error_(self, manager, error):
@@ -183,7 +186,7 @@ class Radio(NSObject, protocols=[objc.protocolNamed("CBPeripheralManagerDelegate
             else:
                 emit(progress="reconnect")
                 if not manager.isAdvertising():
-                    manager.startAdvertising_({CB.CBAdvertisementDataLocalNameKey: self.name})
+                    self.advertise(manager)
 
     def peripheralManager_didReceiveReadRequest_(self, manager, req):
         if req.characteristic().UUID() != self.tx.UUID() or (
