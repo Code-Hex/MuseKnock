@@ -18,7 +18,7 @@ import time
 import CoreBluetooth as CB
 import objc
 from Foundation import NSDate, NSObject, NSRunLoop
-from musegadget.ble_framing import ChunkAssembler
+from musegadget.ble_framing import CHUNK_STAGGER_S, ChunkAssembler
 from musegadget.ble_setup import ProvisionFailed, SetupController
 from musegadget.identity import Identity
 from musegadget.network import is_online
@@ -61,6 +61,7 @@ class Radio(NSObject, protocols=[objc.protocolNamed("CBPeripheralManagerDelegate
         self.proof = secrets.token_bytes(8)
         self.outbox = queue.Queue(maxsize=512)
         self.pending = None
+        self.next_notification_at = 0.0
         self.discovery = ChunkAssembler()
         self.packet_length = 20
         self.last_notification = b""
@@ -151,6 +152,7 @@ class Radio(NSObject, protocols=[objc.protocolNamed("CBPeripheralManagerDelegate
             self.central = None
             self.discovery.reset()
             self.pending = None
+            self.next_notification_at = 0.0
             self.last_notification = b""
             while not self.outbox.empty():
                 self.outbox.get_nowait()
@@ -223,11 +225,16 @@ class Radio(NSObject, protocols=[objc.protocolNamed("CBPeripheralManagerDelegate
                     self.pending = self.outbox.get_nowait()
                 except queue.Empty:
                     return
+            now = time.monotonic()
+            # Match the notification cadence of the upstream Linux transport.
+            if now < self.next_notification_at:
+                return
             if not self.manager.updateValue_forCharacteristic_onSubscribedCentrals_(
                     self.pending, self.tx, [self.central]):
                 return
             self.last_notification = self.pending
             self.pending = None
+            self.next_notification_at = now + CHUNK_STAGGER_S
 
 
 def run():
