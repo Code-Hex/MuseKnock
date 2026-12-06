@@ -11,6 +11,7 @@ import logging
 import queue
 import re
 import secrets
+import subprocess
 import sys
 import threading
 import time
@@ -34,6 +35,16 @@ def emit(**fields):
     print(json.dumps(fields), flush=True)
 
 
+def confirm_phone(name):
+    script = """on run argv
+        set msg to "Approve this Bluetooth pairing only if you just selected " & item 1 of argv & " in Muse on your iPhone. This allows the connected phone to receive your Gadget SDK token."
+        set answer to display dialog msg with title "Pair MuseKnock" buttons {"Cancel", "Allow"} default button "Cancel" cancel button "Cancel" giving up after 30
+        if gave up of answer or button returned of answer is not "Allow" then error number -128
+    end run"""
+    return subprocess.Popen(["/usr/bin/osascript", "-e", script, name], stdin=subprocess.DEVNULL,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
 class Network:
     def is_online(self):
         return is_online()
@@ -45,7 +56,7 @@ class Network:
 
 class Radio(NSObject, protocols=[objc.protocolNamed("CBPeripheralManagerDelegate")]):
     @objc.python_method
-    def configure(self, node, sdk):
+    def configure(self, node, sdk, direct=False):
         suffix = re.fullmatch(r"homelink-([a-f0-9]{6})", node)
         if not suffix:
             raise ValueError("Unsupported Worker node ID")
@@ -54,6 +65,8 @@ class Radio(NSObject, protocols=[objc.protocolNamed("CBPeripheralManagerDelegate
             raise ValueError("Worker identity mismatch")
         self.name = identity.ble_name
         self.central = None
+        self.direct = direct
+        self.approval = None
         self.owner_id = None
         self.provisioning = threading.Event()
         self.stopped = None
@@ -114,6 +127,10 @@ class Radio(NSObject, protocols=[objc.protocolNamed("CBPeripheralManagerDelegate
         self.tx = CB.CBMutableCharacteristic.alloc().initWithType_properties_value_permissions_(
             uuid(TX), CB.CBCharacteristicPropertyRead | CB.CBCharacteristicPropertyNotifyEncryptionRequired,
             None, CB.CBAttributePermissionsReadEncryptionRequired)
+        if self.direct:
+            service.setCharacteristics_([self.rx, self.tx])
+            manager.addService_(service)
+            return
         self.verify_char = CB.CBMutableCharacteristic.alloc().initWithType_properties_value_permissions_(
             uuid(VERIFY), CB.CBCharacteristicPropertyWrite, None, CB.CBAttributePermissionsWriteEncryptionRequired)
         description = CB.CBMutableDescriptor.alloc().initWithType_value_(
@@ -133,6 +150,8 @@ class Radio(NSObject, protocols=[objc.protocolNamed("CBPeripheralManagerDelegate
     def peripheralManagerDidStartAdvertising_error_(self, manager, error):
         if error:
             self.stopped = "macOS could not advertise the pairing service."
+        elif self.direct:
+            emit(directAdvertising=self.name)
         elif self.owner_id is None:
             emit(advertising=self.name, proof=self.proof.hex(), service=SERVICE, characteristic=VERIFY)
 
@@ -140,7 +159,9 @@ class Radio(NSObject, protocols=[objc.protocolNamed("CBPeripheralManagerDelegate
         if self.stopped or characteristic.UUID() != self.tx.UUID():
             return
         peer_id = central.identifier()
-        if self.owner_id != peer_id:
+        if self.central is not None and self.central.identifier() != peer_id:
+            return
+        if (not self.direct or self.owner_id is not None) and self.owner_id != peer_id:
             return
         self.central = central
         self.packet_length = central.maximumUpdateValueLength()
@@ -148,6 +169,7 @@ class Radio(NSObject, protocols=[objc.protocolNamed("CBPeripheralManagerDelegate
 
     def peripheralManager_central_didUnsubscribeFromCharacteristic_(self, manager, central, characteristic):
         if self.central is not None and self.central.identifier() == central.identifier():
+            self.cancel_approval()
             self.controller.on_disconnect()
             self.central = None
             self.discovery.reset()
@@ -176,7 +198,7 @@ class Radio(NSObject, protocols=[objc.protocolNamed("CBPeripheralManagerDelegate
 
     def peripheralManager_didReceiveWriteRequests_(self, manager, requests):
         first = requests[0]
-        if first.characteristic().UUID() == self.verify_char.UUID():
+        if not self.direct and first.characteristic().UUID() == self.verify_char.UUID():
             value = bytes(first.value() or b"")
             if re.fullmatch(rb"[0-9a-fA-F]{16}", value):
                 value = bytes.fromhex(value.decode("ascii"))
@@ -213,12 +235,39 @@ class Radio(NSObject, protocols=[objc.protocolNamed("CBPeripheralManagerDelegate
         if not isinstance(message, dict):
             return
         action = message.get("action")
+        if self.direct and self.owner_id is None and action != "get_device_info":
+            if action == "pairing_client_hello" and self.approval is None:
+                try:
+                    self.approval = (confirm_phone(self.name), raw)
+                except OSError:
+                    self.stopped = "Could not open the Mac pairing confirmation."
+            return
         if action in ("get_device_info", "wifi_scan", "pairing_client_hello"):
             emit(progress={"get_device_info": "identity", "wifi_scan": "scan", "pairing_client_hello": "handshake"}[action])
         self.controller.handle_message(raw)
 
     @objc.python_method
+    def cancel_approval(self):
+        if self.approval is not None:
+            dialog, _ = self.approval
+            self.approval = None
+            if dialog.poll() is None:
+                dialog.terminate()
+            dialog.wait()
+
+    @objc.python_method
     def flush(self):
+        if self.approval is not None and self.central is not None and not self.stopped:
+            dialog, hello = self.approval
+            result = dialog.poll()
+            if result is not None:
+                self.approval = None
+                if result != 0:
+                    self.stopped = "Mac pairing approval was cancelled or timed out."
+                    return
+                self.owner_id = self.central.identifier()
+                emit(progress="handshake")
+                self.controller.handle_message(hello)
         while self.central and not self.stopped:
             if self.pending is None:
                 try:
@@ -241,7 +290,7 @@ def run():
     logging.disable(logging.CRITICAL)  # Only the fixed IPC messages may leave this process.
     config = json.loads(sys.stdin.readline())
     radio = Radio.alloc().init()
-    radio.configure(config["nodeId"], config["sdkToken"])
+    radio.configure(config["nodeId"], config["sdkToken"], direct=config.get("direct") is True)
     radio.manager = CB.CBPeripheralManager.alloc().initWithDelegate_queue_(radio, None)
     deadline = time.monotonic() + 600
     done_at = None
@@ -258,6 +307,7 @@ def run():
                     raise RuntimeError(radio.stopped)
         raise RuntimeError("The ten-minute Bluetooth pairing window expired.")
     finally:
+        radio.cancel_approval()
         radio.manager.stopAdvertising()
         radio.manager.removeAllServices()
 

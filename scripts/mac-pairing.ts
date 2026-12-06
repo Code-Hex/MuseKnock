@@ -12,13 +12,14 @@ const event = z.union([
     service: z.uuid(),
     characteristic: z.uuid(),
   }),
+  z.object({ directAdvertising: z.string().regex(/^MuseGadget[A-F0-9]{6}$/) }),
   z.object({ verified: z.literal(true) }),
   z.object({ progress: z.enum(['subscribed', 'identity', 'scan', 'handshake', 'reconnect', 'network']) }),
   z.object({ refreshToken: museDeviceSchema.shape.refreshToken }),
 ])
 
 export async function pairMac(
-  { nodeId, sdkToken }: Pick<MuseDevice, 'nodeId' | 'sdkToken'>,
+  { nodeId, sdkToken, direct = false }: Pick<MuseDevice, 'nodeId' | 'sdkToken'> & { direct?: boolean },
   save: (device: MuseDevice, lifetime: AbortSignal) => Promise<void>,
   signal: AbortSignal,
   report: (message: string) => void = console.log,
@@ -34,7 +35,7 @@ export async function pairMac(
   const lines = createInterface({ input: child.stdout })
   let saved = false
   try {
-    child.stdin.write(JSON.stringify({ nodeId, sdkToken }) + '\n')
+    child.stdin.write(JSON.stringify({ nodeId, sdkToken, direct }) + '\n')
     for await (const line of lines) {
       let raw: unknown
       try {
@@ -43,12 +44,14 @@ export async function pairMac(
         throw new Error('The Mac pairing helper returned an unreadable response.')
       }
       const message = event.parse(raw)
-      if ('advertising' in message) {
+      if ('directAdvertising' in message) {
+        report('In Muse, enable community devices under Settings → Devices, then tap + and select ' + message.directAdvertising + ' directly. Approve the request on your Mac. At the Wi-Fi list, select “Use current connection”.')
+      } else if ('advertising' in message) {
         report('Open a Bluetooth LE reader on your iPhone (such as nRF Connect). Connect to ' + message.advertising + '.')
         report('Open service ' + message.service + ', then write to the MuseKnock verification characteristic ' + message.characteristic + '.')
         report('Choose Write with response. Enter this one-time value as hex bytes or as UTF-8 text: ' + message.proof.toUpperCase())
       } else if ('verified' in message) {
-        report('Phone verified. Disconnect the Bluetooth reader, then open Muse → Settings → Devices → Allow community devices → Add Device → Muse Gadget. Select the same gadget. At the Wi-Fi list, select “Use current connection”.')
+        report('Phone verified. Disconnect the Bluetooth reader, then open Muse → Settings → Devices → Allow community devices → Add Device. Select the same gadget directly from the list. At the Wi-Fi list, select “Use current connection”.')
       } else if ('progress' in message) {
         report('Bluetooth: ' + message.progress)
       } else {

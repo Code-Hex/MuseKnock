@@ -97,6 +97,42 @@ class MacPairingTest(unittest.TestCase):
         self.assertEqual(characteristic.permissions(), CB.CBAttributePermissionsWriteEncryptionRequired)
         self.assertEqual(characteristic.descriptors()[0].value(), "MuseKnock verification")
 
+    def test_direct_mode_requires_mac_approval_before_forwarding_hello(self):
+        for decision in (0, 1):
+            with self.subTest(decision=decision):
+                self.radio.configure("homelink-000001", "fixture-sdk", direct=True)
+                self.subscribe(self.phone)
+                self.subscribe(self.other)
+                received = []
+                self.radio.controller = SimpleNamespace(handle_message=received.append)
+                result = [None]
+                dialog = SimpleNamespace(poll=lambda: result[0])
+                hello = b'{"action":"pairing_client_hello"}'
+                with patch.dict(module["Radio"].flush.__globals__, confirm_phone=lambda name: dialog):
+                    self.write(self.phone, self.radio.rx, b'{"action":"get_device_info"}')
+                    self.write(self.phone, self.radio.rx, hello)
+                    self.write(self.phone, self.radio.rx, b'{"action":"pairing_encrypted"}')
+                    self.assertEqual(self.write(self.other, self.radio.rx, hello), CB.CBATTErrorInsufficientAuthorization)
+                    self.radio.flush()
+                    self.assertEqual(received, [b'{"action":"get_device_info"}'])
+                    result[0] = decision
+                    self.radio.flush()
+                self.assertEqual(hello in received, decision == 0)
+                self.assertEqual(self.radio.owner_id, self.phone.identifier() if decision == 0 else None)
+
+    def test_disconnect_invalidates_direct_approval(self):
+        self.radio.configure("homelink-000001", "fixture-sdk", direct=True)
+        self.subscribe(self.phone)
+        terminated = []
+        dialog = SimpleNamespace(poll=lambda: None, terminate=lambda: terminated.append(True), wait=lambda: 0)
+        with patch.dict(module["Radio"].flush.__globals__, confirm_phone=lambda name: dialog):
+            self.write(self.phone, self.radio.rx, b'{"action":"pairing_client_hello"}')
+            self.disconnect(self.phone)
+            self.subscribe(self.other)
+            self.radio.flush()
+        self.assertEqual(terminated, [True])
+        self.assertIsNone(self.radio.owner_id)
+
     def test_network_probe_observes_recovery(self):
         network = module["Network"]()
         with patch.dict(module["Network"].is_online.__globals__, is_online=iter([False, True]).__next__):

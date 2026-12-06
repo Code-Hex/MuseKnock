@@ -34,6 +34,7 @@
     <label>Muse Gadget SDK token
       <input name="sdkToken" type="password" autocomplete="off" required>
     </label>
+    <label><input name="direct" type="checkbox" DIRECT_CHECKED> Pair directly in Muse and approve on this Mac</label>
     <label><input name="replace" type="checkbox" REPLACE_CHECKED> Replace existing pairing</label>
     <div class="actions">
       <button type="submit">Start pairing</button>
@@ -67,7 +68,7 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           worker: data.get('worker'), admin: data.get('admin'),
-          sdkToken: data.get('sdkToken'), replace: data.has('replace'),
+          sdkToken: data.get('sdkToken'), replace: data.has('replace'), direct: data.has('direct'),
         }),
         signal: pairing.signal,
       })

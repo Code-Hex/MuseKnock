@@ -8,9 +8,11 @@
 
 **ブラウザで Gadget 認証を完了できない場合**は、デプロイ済みの Worker を次の手順で認可します。
 
+BLE リーダーを使わずに接続する場合は **Pair directly in Muse and approve on this Mac** を選ぶか、端末で `npm run pair -- --direct` を実行します。Muse でコミュニティ端末を有効にし、**Settings → Devices → ＋** の一覧から Mac に表示された名前を直接選びます。自分の iPhone で接続を開始した直後に限り、Mac の確認画面で **Allow** を押してください。承認した端末に SDK トークンが渡ります。Wi-Fi 一覧で **Use current connection** を選んだら、手順 4 に進みます。ワンタイムコードで端末を照合する場合は手順 2、3 を使います。
+
 1. Bluetooth 対応の Mac に Node.js 22.12 以降と uv を用意し、ダウンロードしたリポジトリの `Pair MuseKnock.command` を開きます。Mac に開いたペアリング画面に同じ Worker の URL、管理トークン、Gadget SDK トークンを入力し、**Start pairing** を押します。
 2. iPhone の BLE リーダー（例：nRF Connect）で画面に表示された Gadget に接続します。指定のサービスと特性を開き、**Write with response** で画面の確認値を書き込みます。Mac に **Phone verified** と表示されたらリーダーを切断します。
-3. iPhone の Muse アプリで **Settings → Devices** を開き、**Allow community devices** を有効にします。**Add Device → Muse Gadget** から同じ Gadget を選び、Wi-Fi 一覧で **Use current connection** を選びます。
+3. iPhone の Muse アプリで **Settings → Devices** を開き、**Allow community devices** を有効にします。**Add Device（＋）** から同じ Gadget を選び、Wi-Fi 一覧で **Use current connection** を選びます。
 4. Mac に **Pairing complete** と表示されたら、Muse に設定リンクを依頼し、通知先のサイドチャットを登録・選択します。そのチャットにテスト通知が届けば完了です。
 
 この Worker に使う有効なペアリング情報がすでに揃っている場合は、Cloudflare の **Settings → Variables and Secrets** で、同じペアリングの `MUSE_NODE_ID`、`MUSE_SDK_TOKEN`、`MUSE_REFRESH_TOKEN` をシークレットとしてまとめて設定し、デプロイします。管理用 MCP で `begin_muse_pairing` が `configured` を返したら、サイドチャットの登録に進めます。
