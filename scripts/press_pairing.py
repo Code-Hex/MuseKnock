@@ -146,6 +146,9 @@ class PressSetupController(SetupController):
         super().__init__(**kwargs)
         self._request_press = request_press
 
+    def device_info(self):
+        return {**super().device_info(), "mgcommands": 1}
+
     def _handle_client_finished(self, command):
         generation = self._pairing.handle_client_finished(command)
         if not generation:

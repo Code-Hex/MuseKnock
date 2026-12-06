@@ -10,7 +10,8 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from cryptography.hazmat.primitives.asymmetric import ec
-from musegadget.pairing import b64url_decode
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from musegadget.pairing import b64url_decode, record_aad, record_nonce
 
 scripts = Path(__file__).resolve().parents[1] / "scripts"
 with patch.object(sys, "path", [str(scripts), *sys.path]):
@@ -50,11 +51,49 @@ class MacPairingTest(unittest.TestCase):
         self.radio.configure("homelink-000001", "fixture-sdk", direct=True)
         advertisements = []
         manager = SimpleNamespace(startAdvertising_=advertisements.append, isAdvertising=lambda: False)
-        self.radio.peripheralManager_didAddService_error_(manager, object(), None)
+        services = []
+        manager.state = lambda: CB.CBManagerStatePoweredOn
+        manager.addService_ = services.append
+        self.radio.peripheralManagerDidUpdateState_(manager)
+        self.assertEqual(len(services), 2)
+        self.radio.peripheralManager_didAddService_error_(manager, services[1], None)
+        self.assertEqual(advertisements, [])
+        self.radio.peripheralManager_didAddService_error_(manager, services[0], None)
         self.subscribe(self.phone)
         self.radio.peripheralManager_central_didUnsubscribeFromCharacteristic_(manager, self.phone, self.radio.tx)
         expected = {CB.CBAdvertisementDataLocalNameKey: self.radio.name}
         self.assertEqual(advertisements, [expected, expected])
+
+    def test_mgcommands_discovery_and_status_are_independent_of_link_setup(self):
+        self.radio.configure("homelink-000001", "fixture-sdk", direct=True)
+        services = {}
+        self.manager.state = lambda: CB.CBManagerStatePoweredOn
+        self.manager.addService_ = lambda service: services.update({service.UUID().UUIDString(): service})
+        self.radio.peripheralManagerDidUpdateState_(self.manager)
+        mg = services["65E6635D-174A-4AF0-805E-D1EDED7C2A63"]
+        ctrl, data = mg.characteristics()
+        self.assertEqual(ctrl.UUID().UUIDString(), "732CE4AB-9F36-4F11-9147-0BAC4FCE97C4")
+        self.assertEqual(data.UUID().UUIDString(), "5B84AFDF-3B31-4FEF-89E6-514A4A97ABB3")
+        for ch in (ctrl, data):
+            self.assertEqual(ch.properties(), CB.CBCharacteristicPropertyNotify | CB.CBCharacteristicPropertyWriteWithoutResponse)
+        self.assertEqual(self.radio.controller.device_info()["mgcommands"], 1)
+        self.radio.peripheralManager_central_didSubscribeToCharacteristic_(self.manager, self.phone, ctrl)
+        self.assertEqual(self.write(self.phone, ctrl, bytes([10])), CB.CBATTErrorSuccess)
+        sent = []
+        self.radio.manager = self.manager
+        self.manager.updateValue_forCharacteristic_onSubscribedCentrals_ = lambda *args: False
+        self.radio.flush()
+        self.manager.updateValue_forCharacteristic_onSubscribedCentrals_ = lambda *args: sent.append(args) or True
+        self.radio.peripheralManager_central_didSubscribeToCharacteristic_(self.manager, self.phone, data)
+        self.radio.flush()
+        self.assertEqual(sent, [(bytes([8, 0]), ctrl, [self.phone]), (bytes([16, 10]), ctrl, [self.phone])])
+        self.subscribe(self.phone)
+        self.radio.peripheralManager_central_didUnsubscribeFromCharacteristic_(self.manager, self.phone, data)
+        self.assertEqual(self.radio.central, self.phone)
+        self.assertEqual(self.write(self.other, ctrl, bytes([10])), CB.CBATTErrorInsufficientAuthorization)
+        self.assertEqual(self.write(self.phone, ctrl, bytes([5])), CB.CBATTErrorSuccess)
+        self.radio.flush()
+        self.assertEqual(sent[-1], (bytes([25, 5, 1, 1, 0]), ctrl, [self.phone]))
 
     def write(self, peer, characteristic, value):
         request = SimpleNamespace(central=lambda: peer, characteristic=lambda: characteristic,
@@ -148,6 +187,40 @@ class MacPairingTest(unittest.TestCase):
                 self.radio.flush()
                 self.assertEqual(self.radio.controller._pairing.confirmed, decision == 0)
                 self.assertEqual(bool(self.radio.controller._pairing.mark_provisioning()), decision == 0)
+
+    def test_peer_receives_sdk_token_only_in_confirmed_record(self):
+        finished = self.start_press_session()
+        self.assertNotIn("sdk_token", self.radio.controller.device_info())
+        decision = [None]
+        dialog = SimpleNamespace(poll=lambda: decision[0])
+        packets = []
+        self.radio.manager = SimpleNamespace(updateValue_forCharacteristic_onSubscribedCentrals_=
+                                             lambda data, *_: packets.append(data) or True)
+        with patch.dict(module["Radio"].flush.__globals__, confirm_phone=lambda name: dialog):
+            self.radio.inspect_discovery(json.dumps(finished).encode())
+
+        # Mobile receive key from the same official community_v5 vector.
+        key = AESGCM(bytes.fromhex("2208c6d80caa35cd71a5d89ae5f1bf0856e01def5a5e23c82aba926847631e0c"))
+        for counter, expected in enumerate((
+            {"type": "status", "status": "confirm_required"},
+            {"type": "status", "status": "pairing_confirmed", "sdk_token": "fixture-sdk"},
+        )):
+            if counter == 1:
+                decision[0] = 0
+            self.radio.flush()
+            while self.radio.pending or not self.radio.outbox.empty():
+                self.radio.next_notification_at = 0
+                self.radio.flush()
+            assembler = module["ChunkAssembler"]()
+            messages = [raw for packet in packets if (raw := assembler.feed(packet)) is not None]
+            packets.clear()
+            self.assertEqual(len(messages), 1)
+            envelope = json.loads(messages[0])
+            self.assertEqual(envelope["type"], "pairing_encrypted")
+            self.assertEqual(envelope["counter"], str(counter))
+            body = b64url_decode(envelope["ciphertext"]) + b64url_decode(envelope["tag"])
+            decoded = key.decrypt(record_nonce(1, counter), body, record_aad(finished["session_id"], 1, counter))
+            self.assertEqual(json.loads(decoded), expected)
 
     def test_invalid_finished_never_opens_a_dialog(self):
         finished = self.start_press_session()

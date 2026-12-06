@@ -25,6 +25,7 @@ from musegadget.identity import Identity
 from musegadget.network import is_online
 from musegadget.pairing import PairingSession
 
+from mgcommands import GadgetCommands
 from press_pairing import PressPairingSession, PressSetupController
 
 SERVICE = "7fdd3d1c-38ea-46cf-8b46-314ecf5f240c"
@@ -68,6 +69,8 @@ class Radio(NSObject, protocols=[objc.protocolNamed("CBPeripheralManagerDelegate
         self.name = identity.ble_name
         self.central = None
         self.direct = direct
+        self.commands = GadgetCommands() if direct else None
+        self.publishing = set()
         self.approval = None
         self.owner_id = None
         self.provisioning = threading.Event()
@@ -134,7 +137,9 @@ class Radio(NSObject, protocols=[objc.protocolNamed("CBPeripheralManagerDelegate
             None, CB.CBAttributePermissionsReadEncryptionRequired)
         if self.direct:
             service.setCharacteristics_([self.rx, self.tx])
+            self.publishing = {service.UUID(), self.commands.service.UUID()}
             manager.addService_(service)
+            manager.addService_(self.commands.service)
             return
         self.verify_char = CB.CBMutableCharacteristic.alloc().initWithType_properties_value_permissions_(
             uuid(VERIFY), CB.CBCharacteristicPropertyWrite, None, CB.CBAttributePermissionsWriteEncryptionRequired)
@@ -148,6 +153,12 @@ class Radio(NSObject, protocols=[objc.protocolNamed("CBPeripheralManagerDelegate
         if error:
             self.stopped = "macOS could not publish the Bluetooth service."
             return
+        if self.stopped:
+            return
+        if self.direct:
+            self.publishing.discard(service.UUID())
+            if self.publishing:
+                return
         self.advertise(manager)
 
     @objc.python_method
@@ -164,6 +175,9 @@ class Radio(NSObject, protocols=[objc.protocolNamed("CBPeripheralManagerDelegate
             emit(advertising=self.name, proof=self.proof.hex(), service=SERVICE, characteristic=VERIFY)
 
     def peripheralManager_central_didSubscribeToCharacteristic_(self, manager, central, characteristic):
+        if self.commands and self.commands.contains(characteristic):
+            self.commands.subscribe(central, characteristic)
+            return
         if self.stopped or characteristic.UUID() != self.tx.UUID():
             return
         peer_id = central.identifier()
@@ -176,6 +190,9 @@ class Radio(NSObject, protocols=[objc.protocolNamed("CBPeripheralManagerDelegate
         emit(progress="subscribed")
 
     def peripheralManager_central_didUnsubscribeFromCharacteristic_(self, manager, central, characteristic):
+        if self.commands and self.commands.contains(characteristic):
+            self.commands.unsubscribe(central, characteristic)
+            return
         if self.central is not None and self.central.identifier() == central.identifier():
             self.cancel_approval()
             self.controller.on_disconnect()
@@ -206,6 +223,10 @@ class Radio(NSObject, protocols=[objc.protocolNamed("CBPeripheralManagerDelegate
 
     def peripheralManager_didReceiveWriteRequests_(self, manager, requests):
         first = requests[0]
+        if self.commands and self.commands.contains(first.characteristic()):
+            result = CB.CBATTErrorUnlikelyError if self.stopped else self.commands.write_requests(requests)
+            manager.respondToRequest_withResult_(first, result)
+            return
         if not self.direct and first.characteristic().UUID() == self.verify_char.UUID():
             value = bytes(first.value() or b"")
             if re.fullmatch(rb"[0-9a-fA-F]{16}", value):
@@ -269,6 +290,8 @@ class Radio(NSObject, protocols=[objc.protocolNamed("CBPeripheralManagerDelegate
 
     @objc.python_method
     def flush(self):
+        if self.commands and self.commands.pending and not self.stopped:
+            self.commands.flush(self.manager)
         if self.approval is not None and self.central is not None and not self.stopped:
             dialog, generation = self.approval
             result = dialog.poll()
