@@ -18,7 +18,9 @@ test('the pairing page accepts credentials only from its local origin', async (t
   const screen = await fetch(page.url)
   assert.equal(screen.status, 200)
   assert.equal(screen.headers.get('Cache-Control'), 'no-store')
-  assert.match(await screen.text(), /Start pairing/)
+  const html = await screen.text()
+  assert.match(html, /Start pairing/)
+  assert.match(html, /name="direct" type="checkbox" checked/)
   const submit = (origin: string) => fetch(page.url, {
     method: 'POST',
     headers: { Origin: origin, 'Content-Type': 'application/json' },

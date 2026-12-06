@@ -9,12 +9,13 @@ import { pairMac } from './mac-pairing.ts'
 import { startPairingPage } from './pair-browser.ts'
 
 async function pair() {
-  const { values: { replace, browser } } = parseArgs({
-    options: { replace: { type: 'boolean', default: false }, browser: { type: 'boolean' } },
+  const { values: { replace, browser, direct } } = parseArgs({
+    allowNegative: true,
+    options: { replace: { type: 'boolean', default: false }, browser: { type: 'boolean' }, direct: { type: 'boolean', default: true } },
   })
   if (process.platform !== 'darwin') throw new Error('Run npm run pair on a Bluetooth-enabled Mac.')
   if (browser) {
-    const page = await startPairingPage(replace)
+    const page = await startPairingPage(replace, direct)
     console.log('Open ' + page.url.href + ' to pair. Keep this window open until pairing finishes.')
     try {
       await promisify(execFile)('/usr/bin/open', [page.url.href])
@@ -69,7 +70,7 @@ async function pair() {
 
     const sdkToken = await prompt('Muse Gadget SDK token: ', true)
     if (!museDeviceSchema.shape.sdkToken.safeParse(sdkToken).success) throw new Error('Invalid SDK token format.')
-    await pairMac({ nodeId: pairing.nodeId, sdkToken }, (device, lifetime) =>
+    await pairMac({ nodeId: pairing.nodeId, sdkToken, direct }, (device, lifetime) =>
       uploadPairing(connection, device, pairing.replaces, lifetime), cancelled.signal)
     console.log('Pairing saved in your Worker. Register your existing side chat through the Muse MCP connector.')
   } finally {

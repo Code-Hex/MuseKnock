@@ -15,6 +15,7 @@ const input = z.object({
   admin: z.string().trim().regex(/^[\x21-\x7e]{1,1024}$/),
   sdkToken: z.string().trim().pipe(museDeviceSchema.shape.sdkToken),
   replace: z.boolean(),
+  direct: z.boolean().optional(),
 })
 
 async function readInput(request: IncomingMessage) {
@@ -33,11 +34,12 @@ async function readInput(request: IncomingMessage) {
   }
 }
 
-export async function startPairingPage(replace = false) {
+export async function startPairingPage(replace = false, defaultDirect = true) {
   const path = '/pair/' + randomBytes(18).toString('base64url')
   const nonce = randomBytes(18).toString('base64')
   const html = (await readFile(new URL('./pair-browser.html', import.meta.url), 'utf8'))
     .replace('SCRIPT_NONCE', nonce)
+    .replace('DIRECT_CHECKED', defaultDirect ? 'checked' : '')
     .replace('REPLACE_CHECKED', replace ? 'checked' : '')
   const lifetime = new AbortController()
   let url: URL
@@ -65,7 +67,7 @@ export async function startPairingPage(replace = false) {
     try {
       const result = await readInput(request)
       if (!result?.success) return response.writeHead(400).end()
-      const { worker, admin, sdkToken, replace } = result.data
+      const { worker, admin, sdkToken, replace, direct = defaultDirect } = result.data
       const connection = { worker, admin, signal }
       response.writeHead(200, { 'Content-Type': 'application/x-ndjson; charset=utf-8' })
       const report = (message: string) => response.write(JSON.stringify({ message }) + '\n')
@@ -78,7 +80,7 @@ export async function startPairingPage(replace = false) {
           report('This Worker already has a pairing. Continue with side chat registration in Muse.')
         } else {
           report('Starting Bluetooth. Allow access if macOS asks.')
-          await pairMac({ nodeId: pairing.nodeId, sdkToken }, (device, radio) =>
+          await pairMac({ nodeId: pairing.nodeId, sdkToken, direct }, (device, radio) =>
             uploadPairing(connection, device, pairing.replaces, radio), signal, report)
           report('Pairing saved in your Worker. Register the side chat through the Muse connector.')
         }
