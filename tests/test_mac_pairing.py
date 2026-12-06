@@ -4,6 +4,7 @@ import io
 import json
 import runpy
 import sys
+import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -11,7 +12,7 @@ from unittest.mock import patch
 
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-from musegadget.pairing import b64url_decode, record_aad, record_nonce
+from musegadget.pairing import PairingState, b64url_decode, record_aad, record_nonce
 
 scripts = Path(__file__).resolve().parents[1] / "scripts"
 with patch.object(sys, "path", [str(scripts), *sys.path]):
@@ -338,6 +339,41 @@ class MacPairingTest(unittest.TestCase):
                     with self.assertRaises(module["ProvisionFailed"]):
                         self.radio.provision(creds, lambda save: save())
             self.assertEqual(json.loads(out.getvalue()), {"refreshToken": "fixture-refresh"})
+
+    def test_direct_provision_waits_for_worker_ack_before_auth_ok(self):
+        for reply, expected in (("saved\n", "auth_ok"), ("", "error_auth_failed")):
+            with self.subTest(reply=reply):
+                self.radio.configure("homelink-000001", "fixture-sdk", direct=True)
+                self.subscribe(self.phone)
+                controller = self.radio.controller
+                self.assertEqual(controller.device_info().get("wifi"), "none")
+                pairing = controller._pairing
+                pairing._state = PairingState.READY
+                pairing._deadline = pairing._clock() + 60
+                waiting, release, answered = threading.Event(), threading.Event(), threading.Event()
+                responses = []
+
+                def receive_ack():
+                    waiting.set()
+                    release.wait(2)
+                    return reply
+
+                def status(value, generation):
+                    responses.append(value)
+                    answered.set()
+
+                controller.send_status = status
+                store = SimpleNamespace(readline=receive_ack)
+                with contextlib.redirect_stdout(io.StringIO()) as output, patch.object(sys, "stdin", store):
+                    controller.handle_message(b'{"action":"provision_v2","token_type":"device",'
+                                              b'"access_token":"fixture-access","refresh_token":"fixture-refresh"}',
+                                              decrypted=True)
+                    self.assertTrue(waiting.wait(2))
+                    self.assertEqual(json.loads(output.getvalue()), {"refreshToken": "fixture-refresh"})
+                    self.assertEqual(responses, [])
+                    release.set()
+                    self.assertTrue(answered.wait(2))
+                    self.assertEqual(responses, [expected])
 
     def test_disconnected_session_never_releases_credentials(self):
         self.radio.stopped = "disconnected"

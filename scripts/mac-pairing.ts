@@ -19,7 +19,7 @@ const event = z.union([
 ])
 
 export async function pairMac(
-  { nodeId, sdkToken, direct = false }: Pick<MuseDevice, 'nodeId' | 'sdkToken'> & { direct?: boolean },
+  { nodeId, sdkToken, direct = true }: Pick<MuseDevice, 'nodeId' | 'sdkToken'> & { direct?: boolean },
   save: (device: MuseDevice, lifetime: AbortSignal) => Promise<void>,
   signal: AbortSignal,
   report: (message: string) => void = console.log,
@@ -45,7 +45,7 @@ export async function pairMac(
       }
       const message = event.parse(raw)
       if ('directAdvertising' in message) {
-        report('In Muse, enable community devices under Settings → Devices, then tap + and select ' + message.directAdvertising + ' directly. Approve the request on your Mac. At the Wi-Fi list, select “Use current connection”.')
+        report('In Muse, enable community devices under Settings → Devices, then tap + and select ' + message.directAdvertising + ' directly. Approve the request on your Mac and continue setup in Muse. Wait for confirmation that pairing was saved in your Worker.')
       } else if ('advertising' in message) {
         report('Open a Bluetooth LE reader on your iPhone (such as nRF Connect). Connect to ' + message.advertising + '.')
         report('Open service ' + message.service + ', then write to the MuseKnock verification characteristic ' + message.characteristic + '.')

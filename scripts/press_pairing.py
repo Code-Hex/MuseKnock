@@ -24,7 +24,7 @@ import hashlib
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-from musegadget.ble_setup import SetupController
+from musegadget.ble_setup import ProvisionFailed, SetupController
 from musegadget.pairing import (
     AUTH_COMMUNITY, BUTTON_CONFIRM_TIMEOUT_S, CLIENT_FINISHED_TIMEOUT_S,
     CONFIRMED_TIMEOUT_S, ERROR_INVALID_HELLO, PAIRING_MODEL, PAIRING_VERSION,
@@ -145,9 +145,41 @@ class PressSetupController(SetupController):
     def __init__(self, *, request_press, **kwargs):
         super().__init__(**kwargs)
         self._request_press = request_press
+        self.saved = False
 
     def device_info(self):
-        return {**super().device_info(), "mgcommands": 1}
+        return {"type": "device_info", "node_id": self._identity.setup_node_id,
+                "version": self._version, "build_sha": "", **self._pairing.device_info(),
+                "wifi": "none", "mgcommands": 1}
+
+    def _handle_wifi_scan(self):
+        self.send_status("error_wifi_unsupported")
+
+    def _handle_provision(self, command):
+        if self.saved:
+            self.send_status("error_pairing_confirm_required")
+            return
+        if any(command.get(key, "") != "" for key in ("ssid", "password")):
+            self.send_status("error_wifi_unsupported")
+            return
+        # Link Setup v5 permits both Wi-Fi fields to be absent for a token-only
+        # gadget. The upstream dispatcher expects strings and starts the worker thread.
+        super()._handle_provision({**command, "ssid": "", "password": ""})
+
+    def _run_provision(self, credentials, generation):
+        def commit(save):
+            return self._pairing.commit_provisioning(generation, save)
+
+        try:
+            self._provision(credentials, commit)
+            self.saved = True
+            self.send_status("auth_ok", generation)
+            self._on_complete()
+        except ProvisionFailed as error:
+            self.send_status(error.status, generation)
+        finally:
+            with self._state_lock:
+                self._provisioning = self.saved
 
     def _handle_client_finished(self, command):
         generation = self._pairing.handle_client_finished(command)

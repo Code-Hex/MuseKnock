@@ -8,12 +8,12 @@
 
 **如果浏览器授权失败**，请通过蓝牙授权已部署的 Worker。
 
-如需直接配对，请勾选 **Pair directly in Muse and approve on this Mac**，或运行 `npm run pair -- --direct`。在 Muse 中启用社区设备，从 **Settings → Devices → +** 列表直接选择 Mac 显示的设备名。仅当你刚用自己的 iPhone 发起连接时，才在 Mac 上选择 **Allow**。获准的手机会收到 SDK 令牌。选择 **Use current connection** 后跳到第 4 步。如需通过一次性验证码核实设备，请执行第 2、3 步。
+1. 在支持蓝牙的 Mac 上安装 Node.js 22.12 或更高版本和 uv。在仓库目录依次运行 `npm ci` 和 `npm run pair`，输入目标 Worker 的网址、它的 `MCP_ADMIN_TOKEN` 和 Gadget SDK 令牌。也可以打开 `Pair MuseKnock.command` 使用浏览器表单。
+2. 在 iPhone 的 Muse 中启用 **Settings → Devices → Allow community devices**，点 **＋**，选择 Mac 上显示的 `MuseGadget…`。
+3. 从自己的 iPhone 发起连接后，在 Mac 上点 **Allow**，并在 Muse 的社区设备确认界面继续配对。
+4. Mac 提示配对信息已保存到 Worker 后，请 Muse 生成设置链接，注册目标侧边对话并确认收到测试通知。
 
-1. 在支持蓝牙的 Mac 上安装 Node.js 22.12 或更高版本和 uv，打开下载的仓库中的 `Pair MuseKnock.command`。在本地配对页面输入同一个 Worker 的网址、管理令牌和 Gadget SDK 令牌，选择 **Start pairing**。
-2. 在 iPhone 上使用 nRF Connect 等 BLE 读取工具连接 Mac 显示的 Gadget。打开指定的服务和特征，通过 **Write with response** 写入页面显示的一次性验证值。Mac 显示 **Phone verified** 后断开读取工具的连接。
-3. 在 iPhone 上打开 Muse 的 **Settings → Devices**，启用 **Allow community devices**。在 **Add Device (+)** 中选择同一个 Gadget，然后在 Wi-Fi 列表中选择 **Use current connection**。
-4. Mac 显示 **Pairing complete** 后，请 Muse 生成设置链接，注册并选择目标侧边对话，确认该对话收到测试通知。
+如需使用原有的一次性验证码流程，请运行 `npm run pair -- --no-direct`，或在浏览器表单中取消勾选 **Pair directly in Muse and approve on this Mac**。按 Mac 上的提示，使用 nRF Connect 等蓝牙工具写入验证码，再返回 Muse。
 
 如果已有供此 Worker 使用的有效配对，可在 Cloudflare 的 **Settings → Variables and Secrets** 中将同一配对的 `MUSE_NODE_ID`、`MUSE_SDK_TOKEN` 和 `MUSE_REFRESH_TOKEN` 一起设为密钥并部署。通过管理 MCP 调用 `begin_muse_pairing`，返回 `configured` 后即可注册侧边对话。
 

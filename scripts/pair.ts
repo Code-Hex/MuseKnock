@@ -10,7 +10,8 @@ import { startPairingPage } from './pair-browser.ts'
 
 async function pair() {
   const { values: { replace, browser, direct } } = parseArgs({
-    options: { replace: { type: 'boolean', default: false }, browser: { type: 'boolean' }, direct: { type: 'boolean', default: false } },
+    allowNegative: true,
+    options: { replace: { type: 'boolean', default: false }, browser: { type: 'boolean' }, direct: { type: 'boolean', default: true } },
   })
   if (process.platform !== 'darwin') throw new Error('Run npm run pair on a Bluetooth-enabled Mac.')
   if (browser) {

@@ -15,7 +15,7 @@ const input = z.object({
   admin: z.string().trim().regex(/^[\x21-\x7e]{1,1024}$/),
   sdkToken: z.string().trim().pipe(museDeviceSchema.shape.sdkToken),
   replace: z.boolean(),
-  direct: z.boolean().default(false),
+  direct: z.boolean().optional(),
 })
 
 async function readInput(request: IncomingMessage) {
@@ -34,12 +34,12 @@ async function readInput(request: IncomingMessage) {
   }
 }
 
-export async function startPairingPage(replace = false, direct = false) {
+export async function startPairingPage(replace = false, defaultDirect = true) {
   const path = '/pair/' + randomBytes(18).toString('base64url')
   const nonce = randomBytes(18).toString('base64')
   const html = (await readFile(new URL('./pair-browser.html', import.meta.url), 'utf8'))
     .replace('SCRIPT_NONCE', nonce)
-    .replace('DIRECT_CHECKED', direct ? 'checked' : '')
+    .replace('DIRECT_CHECKED', defaultDirect ? 'checked' : '')
     .replace('REPLACE_CHECKED', replace ? 'checked' : '')
   const lifetime = new AbortController()
   let url: URL
@@ -67,7 +67,7 @@ export async function startPairingPage(replace = false, direct = false) {
     try {
       const result = await readInput(request)
       if (!result?.success) return response.writeHead(400).end()
-      const { worker, admin, sdkToken, replace, direct } = result.data
+      const { worker, admin, sdkToken, replace, direct = defaultDirect } = result.data
       const connection = { worker, admin, signal }
       response.writeHead(200, { 'Content-Type': 'application/x-ndjson; charset=utf-8' })
       const report = (message: string) => response.write(JSON.stringify({ message }) + '\n')
