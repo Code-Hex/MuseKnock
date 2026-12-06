@@ -13,7 +13,8 @@
     "check": "tsc -p tsconfig.json && tsc -p tsconfig.node.json",
     "test": "tsx --test tests/*.test.*",
     "deploy:local": "wrangler deploy --minify --secrets-file .dev.vars",
-    "pair": "tsx scripts/pair.ts"
+    "pair": "tsx scripts/pair.ts",
+    "pair:local": "uv run --script scripts/pair-mac.py --local"
   },
   "dependencies": {
     "@bufbuild/protobuf": "2.17.0",

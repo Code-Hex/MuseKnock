@@ -2,6 +2,7 @@
 # requires-python = ">=3.13,<3.14"
 # dependencies = [
 #   "pyobjc-framework-CoreBluetooth==13.0",
+#   "pyobjc-framework-Security==13.0",
 #   "musegadget @ https://github.com/facebookincubator/muse-gadget-sdk/archive/e17081a45941415d483642dbe21c2a2e6ef85a13.tar.gz#subdirectory=linux&sha256=dcb48c9771a895f5a1f2d18e2d67795461a78138c897e5bddf112f4f9d212ad5",
 # ]
 # ///
@@ -25,6 +26,7 @@ from musegadget.identity import Identity
 from musegadget.network import is_online
 from musegadget.pairing import PairingSession
 
+from local_pairing import LocalSetupController, ask_sdk_token, save_to_keychain
 from mgcommands import GadgetCommands
 from press_pairing import PressPairingSession, PressSetupController
 
@@ -59,7 +61,8 @@ class Network:
 
 class Radio(NSObject, protocols=[objc.protocolNamed("CBPeripheralManagerDelegate")]):
     @objc.python_method
-    def configure(self, node, sdk, direct=False):
+    def configure(self, node, sdk, direct=False, local=False):
+        direct = direct or local
         suffix = re.fullmatch(r"homelink-([a-f0-9]{6})", node)
         if not suffix:
             raise ValueError("Unsupported Worker node ID")
@@ -85,12 +88,16 @@ class Radio(NSObject, protocols=[objc.protocolNamed("CBPeripheralManagerDelegate
         self.last_notification = b""
         session = PressPairingSession if direct else PairingSession
         controller = PressSetupController if direct else SetupController
+        options = {"request_press": self.request_press} if direct else {}
+        if local:
+            controller = LocalSetupController
+            options["save_local"] = save_to_keychain
         self.controller = controller(
             pairing=session(node_id=node, device_id=identity.device_id,
                                    mac=identity.mac, firmware_version="1.0.0", sdk_token=sdk),
             identity=identity, version="1.0.0", transport=self, network=Network(),
             provision=self.provision, on_complete=self.completed.set,
-            **({"request_press": self.request_press} if direct else {}),
+            **options,
         )
 
     @objc.python_method
@@ -324,9 +331,13 @@ class Radio(NSObject, protocols=[objc.protocolNamed("CBPeripheralManagerDelegate
 
 def run():
     logging.disable(logging.CRITICAL)  # Only the fixed IPC messages may leave this process.
-    config = json.loads(sys.stdin.readline())
     radio = Radio.alloc().init()
-    radio.configure(config["nodeId"], config["sdkToken"], direct=config.get("direct") is True)
+    local = sys.argv[1:] == ["--local"]
+    if local:
+        radio.configure("homelink-" + secrets.token_hex(3), ask_sdk_token(), local=True)
+    else:
+        config = json.loads(sys.stdin.readline())
+        radio.configure(config["nodeId"], config["sdkToken"], direct=config.get("direct") is True)
     radio.manager = CB.CBPeripheralManager.alloc().initWithDelegate_queue_(radio, None)
     deadline = time.monotonic() + 600
     done_at = None
@@ -338,6 +349,8 @@ def run():
                 if radio.completed.is_set() and not radio.pending and radio.outbox.empty():
                     done_at = done_at or time.monotonic()
                     if time.monotonic() - done_at > 0.75 or radio.stopped:
+                        if local:
+                            emit(localPairingSaved=radio.name)
                         return
                 if radio.stopped:
                     raise RuntimeError(radio.stopped)
