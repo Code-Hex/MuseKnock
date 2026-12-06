@@ -25,6 +25,8 @@ from musegadget.identity import Identity
 from musegadget.network import is_online
 from musegadget.pairing import PairingSession
 
+from press_pairing import PressPairingSession, PressSetupController
+
 SERVICE = "7fdd3d1c-38ea-46cf-8b46-314ecf5f240c"
 RX = "4d593029-28a2-4a6e-a1f0-3c2d5e8f9b01"
 TX = "d75dc4ca-7b2b-4e9c-8f0a-1d2e3f4a5b6c"
@@ -38,7 +40,7 @@ def emit(**fields):
 def confirm_phone(name):
     script = """on run argv
         set msg to "Approve this Bluetooth pairing only if you just selected " & item 1 of argv & " in Muse on your iPhone. This allows the connected phone to receive your Gadget SDK token."
-        set answer to display dialog msg with title "Pair MuseKnock" buttons {"Cancel", "Allow"} default button "Cancel" cancel button "Cancel" giving up after 30
+        set answer to display dialog msg with title "Pair MuseKnock" buttons {"Cancel", "Allow"} default button "Cancel" cancel button "Cancel" giving up after 60
         if gave up of answer or button returned of answer is not "Allow" then error number -128
     end run"""
     return subprocess.Popen(["/usr/bin/osascript", "-e", script, name], stdin=subprocess.DEVNULL,
@@ -78,11 +80,14 @@ class Radio(NSObject, protocols=[objc.protocolNamed("CBPeripheralManagerDelegate
         self.discovery = ChunkAssembler()
         self.packet_length = 20
         self.last_notification = b""
-        self.controller = SetupController(
-            pairing=PairingSession(node_id=node, device_id=identity.device_id,
+        session = PressPairingSession if direct else PairingSession
+        controller = PressSetupController if direct else SetupController
+        self.controller = controller(
+            pairing=session(node_id=node, device_id=identity.device_id,
                                    mac=identity.mac, firmware_version="1.0.0", sdk_token=sdk),
             identity=identity, version="1.0.0", transport=self, network=Network(),
             provision=self.provision, on_complete=self.completed.set,
+            **({"request_press": self.request_press} if direct else {}),
         )
 
     @objc.python_method
@@ -238,16 +243,20 @@ class Radio(NSObject, protocols=[objc.protocolNamed("CBPeripheralManagerDelegate
         if not isinstance(message, dict):
             return
         action = message.get("action")
-        if self.direct and self.owner_id is None and action != "get_device_info":
-            if action == "pairing_client_hello" and self.approval is None:
-                try:
-                    self.approval = (confirm_phone(self.name), raw)
-                except OSError:
-                    self.stopped = "Could not open the Mac pairing confirmation."
+        if self.direct and action == "pairing_client_hello":
+            self.cancel_approval()
+        if self.direct and action not in ("get_device_info", "pairing_client_hello", "pairing_encrypted"):
             return
         if action in ("get_device_info", "wifi_scan", "pairing_client_hello"):
             emit(progress={"get_device_info": "identity", "wifi_scan": "scan", "pairing_client_hello": "handshake"}[action])
         self.controller.handle_message(raw)
+
+    @objc.python_method
+    def request_press(self, generation):
+        try:
+            self.approval = (confirm_phone(self.name), generation)
+        except OSError:
+            self.stopped = "Could not open the Mac pairing confirmation."
 
     @objc.python_method
     def cancel_approval(self):
@@ -261,16 +270,17 @@ class Radio(NSObject, protocols=[objc.protocolNamed("CBPeripheralManagerDelegate
     @objc.python_method
     def flush(self):
         if self.approval is not None and self.central is not None and not self.stopped:
-            dialog, hello = self.approval
+            dialog, generation = self.approval
             result = dialog.poll()
             if result is not None:
                 self.approval = None
                 if result != 0:
                     self.stopped = "Mac pairing approval was cancelled or timed out."
                     return
+                if not self.controller.approve(generation):
+                    self.stopped = "The pairing request expired before the Mac approved it."
+                    return
                 self.owner_id = self.central.identifier()
-                emit(progress="handshake")
-                self.controller.handle_message(hello)
         while self.central and not self.stopped:
             if self.pending is None:
                 try:
