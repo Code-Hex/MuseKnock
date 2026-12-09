@@ -24,7 +24,8 @@ export type BrowserSetupSession = {
   methods?: { id: string; type: string }[]
   selectedMethod?: string
   passwordAvailable?: boolean
-  stage: 'contact' | 'otp' | 'password' | 'two_factor' | 'done' | 'error'
+  stage: 'contact' | 'otp' | 'password' | 'two_factor' | 'account_selection' | 'done' | 'error'
+  accounts?: { id: string; label: string }[]
   error?: BrowserSetupIssue
 }
 
@@ -140,7 +141,9 @@ export async function encryptWebPassword(password: string, keyId: number, public
 }
 
 async function acceptCredentials(session: BrowserSetupSession, data: Json, sdkToken: string, request: Request) {
-  if (data.checkpoint_required || data.checkpoint_url || data.reactivation_required || data.account_selection_required) {
+  const hasAccounts = Array.isArray(data.accounts) && data.accounts.length > 0
+  if (data.checkpoint_required || data.checkpoint_url || data.reactivation_required ||
+      (data.account_selection_required && !hasAccounts)) {
     session.stage = 'error'
     session.error = { kind: 'manual_check' }
     return { session }
@@ -163,6 +166,24 @@ async function acceptCredentials(session: BrowserSetupSession, data: Json, sdkTo
   }
   const meta = data.auth_meta_session ? object(data.auth_meta_session) : null
   const frl = meta && string(meta.frl_access_token)
+  if (!frl && hasAccounts) {
+    const idFields = ['id', 'account_id', 'abra_user_id', 'fbid', 'user_id']
+    const labelFields = ['name', 'display_name', 'email', 'contact_point', 'username']
+    const accounts = (data.accounts as unknown[]).flatMap(entry => {
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return []
+      const item = entry as Json
+      const idField = idFields.find(field => string(item[field]) || typeof item[field] === 'number')
+      if (!idField) return []
+      const labelField = labelFields.find(field => string(item[field]))
+      return [{ id: String(item[idField]), label: labelField ? String(item[labelField]) : String(item[idField]) }]
+    })
+    if (accounts.length) {
+      session.accounts = accounts
+      session.stage = 'account_selection'
+      session.error = undefined
+      return { session }
+    }
+  }
   if (!frl) throw new Error('Muse login did not return a session')
   const exchanged = await postHatch('/hatch/login', { frl_access_token: frl }, frl, request)
   const access = string(exchanged.access_token)
@@ -220,6 +241,9 @@ export async function advanceWebLogin(session: BrowserSetupSession, action: stri
     }, request)
   } else if (action === 'otp' && session.stage === 'otp') {
     response = await postWeb(session, '/api/auth/native/confirm-otp', { otp_code: value, return_to: '/' }, request)
+  } else if (action === 'select_account' && session.stage === 'account_selection' &&
+      session.accounts?.some(account => account.id === value)) {
+    response = await postWeb(session, '/api/auth/native/select-account', { account_id: value }, request)
   } else if (action === 'two_factor' && session.stage === 'two_factor' && session.selectedMethod) {
     response = await postWeb(session, '/api/auth/native/two-factor', {
       code: value, method_id: session.selectedMethod, remember_device: false,
