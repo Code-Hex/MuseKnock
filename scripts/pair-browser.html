@@ -10,7 +10,7 @@
   h1 { font-size: clamp(1.9rem, 6vw, 2.6rem); line-height: 1.1; margin: 0 0 1rem; }
   form { margin-top: 1.75rem; }
   label { display: block; font-weight: 600; margin-top: 1rem; }
-  input:not([type=checkbox]) {
+  input:not([type=checkbox]), select {
     box-sizing: border-box; display: block; width: 100%; margin-top: .35rem;
     padding: .65rem .75rem; border: 1px solid GrayText; border-radius: .35rem;
     background: Field; color: FieldText; font: inherit;
@@ -34,7 +34,14 @@
     <label>Muse Gadget SDK token
       <input name="sdkToken" type="password" autocomplete="off" required>
     </label>
-    <label><input name="direct" type="checkbox" DIRECT_CHECKED> Pair directly in Muse and approve on this Mac</label>
+    <label>Pairing method
+      <select name="mode">
+        <option value="direct" DIRECT_SELECTED>iPhone — verify Bluetooth address</option>
+        <option value="link">iPhone — Muse Link (no bond)</option>
+        <option value="verify" VERIFY_SELECTED>iPhone — one-time code with BLE reader</option>
+      </select>
+    </label>
+    <p id="warning" hidden>Muse Link cannot verify the phone’s identity. Pair in a private place. Select the gadget in Muse on your phone first. Click Allow on this Mac only while Muse is waiting for confirmation.</p>
     <label><input name="replace" type="checkbox" REPLACE_CHECKED> Replace existing pairing</label>
     <div class="actions">
       <button type="submit">Start pairing</button>
@@ -46,6 +53,11 @@
 </main>
 <script nonce="SCRIPT_NONCE">
   const form = document.querySelector('form')
+  const mode = form.elements.mode
+  mode.onchange = () => {
+    document.getElementById('warning').hidden = mode.value !== 'link'
+  }
+  mode.onchange()
   const start = form.querySelector('[type=submit]')
   const cancel = form.querySelector('[type=button]')
   const log = document.querySelector('ol')
@@ -58,6 +70,7 @@
     const data = new FormData(form)
     pairing = new AbortController()
     start.disabled = true
+    mode.disabled = true
     cancel.disabled = false
     log.replaceChildren()
     status.textContent = 'Pairing in progress'
@@ -68,7 +81,7 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           worker: data.get('worker'), admin: data.get('admin'),
-          sdkToken: data.get('sdkToken'), replace: data.has('replace'), direct: data.has('direct'),
+          sdkToken: data.get('sdkToken'), replace: data.has('replace'), mode: data.get('mode'),
         }),
         signal: pairing.signal,
       })
@@ -96,12 +109,14 @@
       }
       if (!done) throw new Error('The pairing connection ended. Check the Worker status before retrying.')
       form.reset()
+      mode.onchange()
       status.textContent = 'Pairing complete. You can close this page.'
     } catch (error) {
       status.textContent = pairing.signal.aborted ? 'Pairing cancelled.' : error.message
     } finally {
       pairing = undefined
       start.disabled = done
+      mode.disabled = done
       cancel.disabled = true
     }
   }

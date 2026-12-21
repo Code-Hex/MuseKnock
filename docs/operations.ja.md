@@ -13,7 +13,11 @@
 3. 自分の iPhone で接続を開始したら Mac で **Allow** を押し、Muse のコミュニティデバイス確認画面で続行します。
 4. Mac に Worker への保存完了が表示されたら、Muse に設定リンクを依頼し、通知先のサイドチャットを登録してテスト通知を確認します。
 
-macOS が指定した iPhone のペアリング情報と接続元を照合できた場合に、Mac に承認画面が表示されます。照合できない場合や、従来のワンタイムコードを使う場合は `npm run pair -- --no-direct` を実行します。ブラウザでは **Pair directly in Muse and approve on this Mac** のチェックを外します。Mac の案内に従い、nRF Connect などでコードを書き込んでから Muse に戻ります。
+既定では、macOS が指定した iPhone のペアリング情報と接続元を照合できた場合に、Mac に承認画面が表示されます。
+
+承認画面が出る前に macOS がペアリングを拒否する場合は、ブラウザで **iPhone — Muse Link (no bond)** を選び、手順 2 のアドレス入力を省略します。Muse Link は認証情報を暗号化しますが、Mac は接続元の端末を照合できません。承認すると接続先に SDK トークンが渡るため、周囲に人がいない場所で、自分の iPhone の Muse で該当する機器を選び、承認待ちになったときだけ **Allow** を押してください。**Cancel** 後に再試行する場合は、`Pair MuseKnock.command` を開き直して新しいページを使ってください。
+
+従来のワンタイムコードを使う場合は `npm run pair -- --no-direct` を実行します。ブラウザでは **Pairing method** で **iPhone — one-time code with BLE reader** を選びます。Mac の案内に従い、nRF Connect などでコードを書き込んでから Muse に戻ります。
 
 この Worker に使う有効なペアリング情報がすでに揃っている場合は、Cloudflare の **Settings → Variables and Secrets** で、同じペアリングの `MUSE_NODE_ID`、`MUSE_SDK_TOKEN`、`MUSE_REFRESH_TOKEN` をシークレットとしてまとめて設定し、デプロイします。管理用 MCP で `begin_muse_pairing` が `configured` を返したら、サイドチャットの登録に進めます。
 
