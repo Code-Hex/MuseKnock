@@ -68,13 +68,20 @@ def matches_bond(device, central):
     return peripheral is not None and peripheral.identifier() == central.identifier()
 
 
-def confirm_phone(name):
+def confirm_phone(name, link=False):
+    message = (
+        f"Allow the connected phone to receive your Gadget SDK token for {name}? "
+        "This Mac cannot verify its identity. Only allow if you just selected this gadget "
+        "and Muse on your phone is waiting for confirmation. Otherwise cancel."
+        if link else
+        f"Your selected iPhone is requesting access to {name} in Muse. Allow this iPhone to receive your Gadget SDK token?"
+    )
     script = """on run argv
-        set msg to "Your selected iPhone is requesting access to " & item 1 of argv & " in Muse. Allow this iPhone to receive your Gadget SDK token?"
+        set msg to item 1 of argv
         set answer to display dialog msg with title "Pair MuseKnock" buttons {"Cancel", "Allow"} default button "Cancel" cancel button "Cancel" giving up after 60
         if gave up of answer or button returned of answer is not "Allow" then error number -128
     end run"""
-    return subprocess.Popen(["/usr/bin/osascript", "-e", script, name], stdin=subprocess.DEVNULL,
+    return subprocess.Popen(["/usr/bin/osascript", "-e", script, message], stdin=subprocess.DEVNULL,
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
@@ -89,7 +96,9 @@ class Network:
 
 class Radio(NSObject, protocols=[objc.protocolNamed("CBPeripheralManagerDelegate")]):
     @objc.python_method
-    def configure(self, node, sdk, direct=False, phone_address=None):
+    def configure(self, node, sdk, direct=False, phone_address=None, link=False):
+        if link and (not direct or phone_address):
+            raise ValueError("Invalid Link pairing mode")
         suffix = re.fullmatch(r"homelink-([a-f0-9]{6})", node)
         if not suffix:
             raise ValueError("Unsupported Worker node ID")
@@ -99,10 +108,12 @@ class Radio(NSObject, protocols=[objc.protocolNamed("CBPeripheralManagerDelegate
         self.name = identity.ble_name
         self.central = None
         self.direct = direct
+        self.link = link
         self.phone_address = phone_address
         self.commands = GadgetCommands() if direct else None
         self.publishing = set()
         self.approval = None
+        self.pending_press = None
         self.owner_id = None
         self.provisioning = threading.Event()
         self.stopped = None
@@ -161,12 +172,16 @@ class Radio(NSObject, protocols=[objc.protocolNamed("CBPeripheralManagerDelegate
             return
         uuid = CB.CBUUID.UUIDWithString_
         service = CB.CBMutableService.alloc().initWithType_primary_(uuid(SERVICE), True)
+        # Muse Link Setup uses open GATT with encrypted v5 records and a local
+        # press. The address and BLE reader modes still require a bonded link.
+        write = CB.CBAttributePermissionsWriteable if self.link else CB.CBAttributePermissionsWriteEncryptionRequired
+        read = CB.CBAttributePermissionsReadable if self.link else CB.CBAttributePermissionsReadEncryptionRequired
+        notify = CB.CBCharacteristicPropertyNotify if self.link else CB.CBCharacteristicPropertyNotifyEncryptionRequired
         self.rx = CB.CBMutableCharacteristic.alloc().initWithType_properties_value_permissions_(
             uuid(RX), CB.CBCharacteristicPropertyWrite | CB.CBCharacteristicPropertyWriteWithoutResponse,
-            None, CB.CBAttributePermissionsWriteEncryptionRequired)
+            None, write)
         self.tx = CB.CBMutableCharacteristic.alloc().initWithType_properties_value_permissions_(
-            uuid(TX), CB.CBCharacteristicPropertyRead | CB.CBCharacteristicPropertyNotifyEncryptionRequired,
-            None, CB.CBAttributePermissionsReadEncryptionRequired)
+            uuid(TX), CB.CBCharacteristicPropertyRead | notify, None, read)
         if self.direct:
             service.setCharacteristics_([self.rx, self.tx])
             self.publishing = {service.UUID(), self.commands.service.UUID()}
@@ -213,7 +228,8 @@ class Radio(NSObject, protocols=[objc.protocolNamed("CBPeripheralManagerDelegate
         if self.stopped or characteristic.UUID() != self.tx.UUID():
             return
         peer_id = central.identifier()
-        if self.direct and (not self.phone_address or not matches_bond(paired_device(self.phone_address), central)):
+        if self.direct and not self.link and (
+                not self.phone_address or not matches_bond(paired_device(self.phone_address), central)):
             emit(progress="unrecognized")
             return
         if self.central is not None and self.central.identifier() != peer_id:
@@ -238,7 +254,9 @@ class Radio(NSObject, protocols=[objc.protocolNamed("CBPeripheralManagerDelegate
             self.last_notification = b""
             while not self.outbox.empty():
                 self.outbox.get_nowait()
-            if self.provisioning.is_set():
+            if self.link and self.owner_id is not None:
+                self.stopped = "The phone disconnected after approval. Check Muse before pairing again."
+            elif self.provisioning.is_set():
                 self.stopped = "The phone disconnected during credential verification."
             else:
                 emit(progress="reconnect")
@@ -302,6 +320,10 @@ class Radio(NSObject, protocols=[objc.protocolNamed("CBPeripheralManagerDelegate
             return
         action = message.get("action")
         if self.direct and action == "pairing_client_hello":
+            if self.link and (self.approval or self.pending_press or self.owner_id is not None):
+                self.cancel_approval()
+                self.stopped = "The pairing request changed. Start pairing again."
+                return
             self.cancel_approval()
         if self.direct and action not in ("get_device_info", "pairing_client_hello", "pairing_encrypted"):
             return
@@ -311,13 +333,24 @@ class Radio(NSObject, protocols=[objc.protocolNamed("CBPeripheralManagerDelegate
 
     @objc.python_method
     def request_press(self, generation):
+        if self.link:
+            # Arm only after CoreBluetooth accepts the last confirm_required
+            # fragment so the operator can check the prompt on their phone.
+            self.pending_press = generation
+            return
+        self.open_approval(generation)
+
+    @objc.python_method
+    def open_approval(self, generation):
         try:
-            self.approval = (confirm_phone(self.name), generation)
+            dialog = confirm_phone(self.name, link=self.link)
+            self.approval = (dialog, generation)
         except OSError:
             self.stopped = "Could not open the Mac pairing confirmation."
 
     @objc.python_method
     def cancel_approval(self):
+        self.pending_press = None
         if self.approval is not None:
             dialog, _ = self.approval
             self.approval = None
@@ -346,6 +379,9 @@ class Radio(NSObject, protocols=[objc.protocolNamed("CBPeripheralManagerDelegate
                 try:
                     self.pending = self.outbox.get_nowait()
                 except queue.Empty:
+                    if self.pending_press is not None:
+                        self.open_approval(self.pending_press)
+                        self.pending_press = None
                     return
             now = time.monotonic()
             # Match the notification cadence of the upstream Linux transport.
@@ -373,8 +409,9 @@ def run():
     radio = Radio.alloc().init()
     config = json.loads(sys.stdin.readline())
     direct = config.get("direct") is True
+    link = config.get("link") is True
     radio.configure(config["nodeId"], config["sdkToken"], direct=direct,
-                    phone_address=select_phone_address() if direct else None)
+                    phone_address=select_phone_address() if direct and not link else None, link=link)
     radio.manager = CB.CBPeripheralManager.alloc().initWithDelegate_queue_(radio, None)
     deadline = time.monotonic() + 600
     done_at = None

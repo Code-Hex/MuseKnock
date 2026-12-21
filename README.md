@@ -39,6 +39,8 @@ Muse can prepare the Worker up to the permissions granted to the connector. Comp
 
 If browser authorization fails, [pair the same Worker over Bluetooth using a Mac and the Muse iPhone app](docs/operations.md#authorize-a-device). Then follow step 4 to register the destination and check a test notification.
 
+If macOS refuses Bluetooth pairing before the **Allow** prompt appears, open `Pair MuseKnock.command` and select **iPhone — Muse Link (no bond)** under **Pairing method**. This skips the Bluetooth address check. Pair in private and click **Allow** only while Muse on your iPhone is waiting for confirmation. The connected phone will receive your Gadget SDK token.
+
 Prepare your Cloudflare and GitHub accounts, the Muse side chat where you want notifications, and your Muse Gadget SDK token (`MUSE_SDK_TOKEN`). The token is for personal, non-commercial use. [Issue an SDK token](https://gadgets.muse.ai/settings/sdk-tokens) · [SDK token terms](https://gadgets.muse.ai/sdk-terms)
 
 **1. Deploy to Cloudflare.** Choose a Worker name and supply these three secrets. Generate the admin token and encryption key separately, keep them in your password manager, then copy the deployed Worker’s HTTPS URL.

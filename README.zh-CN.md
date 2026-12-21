@@ -39,6 +39,8 @@ Muse 会在连接器的权限范围内准备 Worker。按 Muse 的提示完成�
 
 如果浏览器授权失败，可以[使用 Mac 和 iPhone 上的 Muse 应用通过蓝牙配对同一个 Worker](docs/operations.zh-CN.md#首次授权设备)。配对后按步骤 4 注册目标对话并确认收到测试通知。
 
+如果 macOS 在显示 **Allow** 之前拒绝蓝牙配对，请打开 `Pair MuseKnock.command`，在 **Pairing method** 中选择 **iPhone — Muse Link (no bond)**。此方式会跳过蓝牙地址核对。批准后，已连接的手机将收到你的 Gadget SDK 令牌。请在周围没有其他人的地方配对，仅在自己 iPhone 上的 Muse 等待确认时点 **Allow**。
+
 请准备 Cloudflare 和 GitHub 账户、要接收通知的 Muse 侧边对话，以及 Muse Gadget SDK 令牌（`MUSE_SDK_TOKEN`）。该令牌仅供个人非商业用途。[申请 SDK 令牌](https://gadgets.muse.ai/settings/sdk-tokens) · [使用条款](https://gadgets.muse.ai/sdk-terms)
 
 **1. 部署到 Cloudflare。** 选择 Worker 名称并填写以下三项 Secret。管理令牌和加密密钥分别生成，保存在密码管理器中，并记下部署后的 HTTPS 地址。

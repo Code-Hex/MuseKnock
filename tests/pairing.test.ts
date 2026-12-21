@@ -20,14 +20,29 @@ test('the pairing page accepts credentials only from its local origin', async (t
   assert.equal(screen.headers.get('Cache-Control'), 'no-store')
   const html = await screen.text()
   assert.match(html, /Start pairing/)
-  assert.match(html, /name="direct" type="checkbox" checked/)
+  assert.match(html, /value="direct" selected/)
+  assert.match(html, /value="link">iPhone/)
   const submit = (origin: string) => fetch(page.url, {
     method: 'POST',
     headers: { Origin: origin, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ worker: 'http://example.com', admin: 'test', sdkToken, replace: false }),
+    body: JSON.stringify({ worker: 'http://example.com', admin: 'test', sdkToken, replace: false, mode: 'link' }),
   })
   assert.equal((await submit('https://example.com')).status, 403)
   assert.equal((await submit(page.url.origin)).status, 400)
+})
+
+test('the BLE reader option stays selected with --no-direct and unknown modes fail closed', async t => {
+  const page = await startPairingPage(false, false)
+  t.after(page.close)
+  const html = await (await fetch(page.url)).text()
+  assert.match(html, /value="verify" selected/)
+  assert.doesNotMatch(html, /value="direct" selected/)
+  const response = await fetch(page.url, {
+    method: 'POST',
+    headers: { Origin: page.url.origin, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ worker: 'https://example.com', admin: 'test', sdkToken, replace: false, mode: 'unknown' }),
+  })
+  assert.equal(response.status, 400)
 })
 
 test('a lost upload acknowledgement is resolved against the exact pairing after Bluetooth exits', async t => {

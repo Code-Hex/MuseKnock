@@ -177,8 +177,29 @@ class MacPairingTest(unittest.TestCase):
         self.assertEqual(characteristic.permissions(), CB.CBAttributePermissionsWriteEncryptionRequired)
         self.assertEqual(characteristic.descriptors()[0].value(), "MuseKnock verification")
 
-    def start_press_session(self):
-        self.radio.configure("homelink-000001", "fixture-sdk", direct=True, phone_address=self.phone_address)
+    def configure_direct(self, link):
+        node = self.radio.controller._identity.setup_node_id
+        self.radio.configure(node, "fixture-sdk", direct=True, link=link,
+                             phone_address=None if link else self.phone_address)
+
+    def test_only_link_opens_setup_characteristics(self):
+        for link in (False, True):
+            with self.subTest(link=link):
+                self.configure_direct(link)
+                self.manager.state = lambda: CB.CBManagerStatePoweredOn
+                self.manager.addService_ = lambda service: None
+                self.radio.peripheralManagerDidUpdateState_(self.manager)
+                self.assertEqual(self.radio.rx.permissions(), CB.CBAttributePermissionsWriteable if link
+                                 else CB.CBAttributePermissionsWriteEncryptionRequired)
+                self.assertEqual(self.radio.tx.permissions(), CB.CBAttributePermissionsReadable if link
+                                 else CB.CBAttributePermissionsReadEncryptionRequired)
+                notify = CB.CBCharacteristicPropertyNotify if link else CB.CBCharacteristicPropertyNotifyEncryptionRequired
+                self.assertEqual(self.radio.tx.properties(), CB.CBCharacteristicPropertyRead | notify)
+        with self.assertRaises(ValueError):
+            self.radio.configure(self.radio.controller._identity.setup_node_id, "fixture-sdk", direct=False, link=True)
+
+    def start_press_session(self, link=False):
+        self.configure_direct(link)
         self.subscribe(self.phone)
         pairing = self.radio.controller._pairing
         self.assertEqual(pairing.device_info()["pairing_policy"], "confirm_press")
@@ -200,12 +221,54 @@ class MacPairingTest(unittest.TestCase):
         return {"action": "pairing_encrypted", "session_id": ready["session_id"],
                 "counter": "0", "ciphertext": "LO2pD7qlezotlO0Ouabt8DJxV9hOKXgbwZIOrDoxNh-MouF8", "tag": "WLUUWnL6UoWRaJ5Wd5jXhw"}
 
+    def test_link_waits_for_confirmation_to_be_queued_and_binds_approval_to_one_session(self):
+        for decision in (0, 1):
+            with self.subTest(decision=decision):
+                finished = self.start_press_session(link=True)
+                self.subscribe(self.other)
+                self.assertEqual(self.radio.central, self.phone)
+                self.assertEqual(self.write(self.other, self.radio.rx, self.hello), CB.CBATTErrorInsufficientAuthorization)
+                self.radio.manager = SimpleNamespace(updateValue_forCharacteristic_onSubscribedCentrals_=lambda *_: False)
+                dialog = SimpleNamespace(poll=lambda: decision)
+                with patch.dict(Radio.flush.__globals__, confirm_phone=lambda name, link: dialog if link else None):
+                    self.write(self.phone, self.radio.rx, json.dumps(finished).encode())
+                    self.radio.flush()
+                    self.assertIsNone(self.radio.approval)
+                    self.radio.manager.updateValue_forCharacteristic_onSubscribedCentrals_ = lambda *_: True
+                    for _ in range(16):
+                        self.radio.next_notification_at = 0
+                        self.radio.flush()
+                        if self.radio.approval:
+                            break
+                    self.assertIs(self.radio.approval[0], dialog)
+                    self.assertFalse(self.radio.controller._pairing.confirmed)
+                    self.radio.flush()
+                self.assertEqual(self.radio.controller._pairing.confirmed, decision == 0)
+                self.assertEqual(self.radio.owner_id, self.phone.identifier() if decision == 0 else None)
+                self.disconnect(self.phone)
+                self.subscribe(self.other)
+                self.assertIsNone(self.radio.central)
+
+    def test_link_disconnect_or_replaced_hello_cancels_pending_prompt(self):
+        for disconnect in (False, True):
+            with self.subTest(disconnect=disconnect):
+                finished = self.start_press_session(link=True)
+                self.radio.inspect_discovery(json.dumps(finished).encode())
+                self.assertIsNotNone(self.radio.pending_press)
+                if disconnect:
+                    self.disconnect(self.phone)
+                else:
+                    self.radio.inspect_discovery(self.hello)
+                    self.assertIsNotNone(self.radio.stopped)
+                self.assertIsNone(self.radio.pending_press)
+                self.assertFalse(self.radio.controller._pairing.confirmed)
+
     def test_press_requires_authenticated_finished_and_current_local_consent(self):
         for decision in (0, 1):
             with self.subTest(decision=decision):
                 finished = self.start_press_session()
                 dialog = SimpleNamespace(poll=lambda: decision)
-                with patch.dict(module["Radio"].flush.__globals__, confirm_phone=lambda name: dialog):
+                with patch.dict(module["Radio"].flush.__globals__, confirm_phone=lambda name, link: dialog):
                     self.radio.inspect_discovery(json.dumps(finished).encode())
                 self.assertIsNotNone(self.radio.approval)
                 self.assertFalse(self.radio.controller._pairing.confirmed)
@@ -223,7 +286,7 @@ class MacPairingTest(unittest.TestCase):
         packets = []
         self.radio.manager = SimpleNamespace(updateValue_forCharacteristic_onSubscribedCentrals_=
                                              lambda data, *_: packets.append(data) or True)
-        with patch.dict(module["Radio"].flush.__globals__, confirm_phone=lambda name: dialog):
+        with patch.dict(module["Radio"].flush.__globals__, confirm_phone=lambda name, link: dialog):
             self.radio.inspect_discovery(json.dumps(finished).encode())
 
         # Mobile receive key from the same official community_v5 vector.
@@ -263,7 +326,7 @@ class MacPairingTest(unittest.TestCase):
         now = [pairing._clock()]
         pairing._clock = lambda: now[0]
         dialog = SimpleNamespace(poll=lambda: 0)
-        with patch.dict(module["Radio"].flush.__globals__, confirm_phone=lambda name: dialog):
+        with patch.dict(module["Radio"].flush.__globals__, confirm_phone=lambda name, link: dialog):
             self.radio.inspect_discovery(json.dumps(finished).encode())
         now[0] += 61
         self.radio.flush()
@@ -275,7 +338,7 @@ class MacPairingTest(unittest.TestCase):
         finished = self.start_press_session()
         terminated = []
         dialog = SimpleNamespace(poll=lambda: None, terminate=lambda: terminated.append(True), wait=lambda: 0)
-        with patch.dict(module["Radio"].flush.__globals__, confirm_phone=lambda name: dialog):
+        with patch.dict(module["Radio"].flush.__globals__, confirm_phone=lambda name, link: dialog):
             self.radio.inspect_discovery(json.dumps(finished).encode())
             self.disconnect(self.phone)
             self.subscribe(self.other)

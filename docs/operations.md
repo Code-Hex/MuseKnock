@@ -13,7 +13,11 @@ For first-time setup, ask Muse to use the Cloudflare connector from the destinat
 3. After starting the connection on your iPhone, choose **Allow** on the Mac and continue through the community device prompt in Muse.
 4. When the Mac confirms that the Worker saved the pairing, ask Muse for a settings link, register the destination side chat, and verify a test notification.
 
-The Mac prompts for approval once it matches the connection to the selected iPhone’s Bluetooth bond. If macOS cannot resolve the bond, or to use the original one-time code flow, run `npm run pair -- --no-direct` or clear **Pair directly in Muse and approve on this Mac** in the browser form. Follow the Mac instructions to write the code with a BLE reader such as nRF Connect, then return to Muse.
+By default, the Mac prompts for approval once it matches the connection to the selected iPhone’s Bluetooth bond.
+
+If macOS refuses pairing before the prompt appears, select **iPhone — Muse Link (no bond)** in the browser form. Skip the address entry in step 2. Muse Link encrypts setup messages, but the Mac cannot verify the phone’s identity. Pair in private and approve only after selecting the matching gadget in Muse on your iPhone. Approval shares your SDK token with the connected phone. After **Cancel**, reopen `Pair MuseKnock.command` and use the new page to retry.
+
+To use the original one-time code flow, run `npm run pair -- --no-direct` or select **iPhone — one-time code with BLE reader** under **Pairing method** in the browser form. Follow the Mac instructions to write the code with a BLE reader such as nRF Connect, then return to Muse.
 
 If you already have a valid pairing for this Worker, you can use the Cloudflare dashboard. Under **Settings → Variables and Secrets**, add its matching `MUSE_NODE_ID`, `MUSE_SDK_TOKEN` and `MUSE_REFRESH_TOKEN` as secrets and deploy them together. Call `begin_muse_pairing` through the admin connector. When it returns `configured`, continue with side chat registration.
 

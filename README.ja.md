@@ -39,6 +39,8 @@ Muse はコネクタの権限で可能な範囲まで Worker の準備を進め�
 
 ブラウザで Gadget 認証を完了できないときは、同じ Worker を [Mac と iPhone の Muse アプリで Bluetooth ペアリング](docs/operations.ja.md#初回の端末認証)できます。認証後は手順 4 で通知先を登録し、テスト通知を確認します。
 
+Mac で **Allow** が表示される前に Bluetooth ペアリングが拒否される場合は、`Pair MuseKnock.command` を開き、**Pairing method** で **iPhone — Muse Link (no bond)** を選びます。この方式では Bluetooth アドレスを照合しません。承認すると接続先に Gadget SDK トークンが渡るため、周囲に人がいない場所で、自分の iPhone の Muse が承認待ちのときだけ **Allow** を押してください。
+
 Cloudflare と GitHub のアカウント、通知を受け取る Muse サイドチャット、Muse Gadget SDK トークン（`MUSE_SDK_TOKEN`）を用意します。トークンは個人・非商用利用向けです。[SDK トークンを発行する](https://gadgets.muse.ai/settings/sdk-tokens) · [利用条件](https://gadgets.muse.ai/sdk-terms)
 
 **1. Cloudflare にデプロイします。** Worker 名を選び、次の3つを Secret として入力します。管理用トークンと暗号鍵は別々に生成し、パスワードマネージャーに保管します。デプロイ先の HTTPS URL を控えます。
