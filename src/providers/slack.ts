@@ -8,6 +8,15 @@ const envelope = z.object({ type: z.string().min(1) })
 const creationSubtypes = new Set([undefined, 'file_share', 'me_message', 'thread_broadcast', 'bot_message'])
 const verification = z.object({ challenge: z.string().min(1) })
 const entity = z.union([z.string(), z.object({ id: z.string(), name: z.string().optional() })])
+const maxFiles = 20
+const context = {
+  thread_ts: z.string().optional().catch(undefined),
+  files: z
+    .array(z.object({ id: z.string(), name: z.string().optional().catch(undefined), mimetype: z.string().optional().catch(undefined) }))
+    .transform((files) => files.slice(0, maxFiles))
+    .optional()
+    .catch(undefined),
+}
 const eventCallback = z.object({
   event_id: z.string().regex(/^[!-~]{1,128}$/),
   team_id: z.string().optional(),
@@ -18,15 +27,40 @@ const eventCallback = z.object({
     user: entity.optional().catch(undefined),
     text: z.string().optional(),
     ts: z.string().optional(),
+    ...context,
     deleted_ts: z.string().optional(),
     reaction: z.string().optional(),
     item: z.object({ type: z.literal('message'), channel: z.string(), ts: z.string() }).optional().catch(undefined),
     message: z
-      .object({ text: z.string().optional(), ts: z.string().optional() })
+      .object({ text: z.string().optional(), ts: z.string().optional(), ...context })
       .optional()
       .catch(undefined),
   }),
 })
+
+const author = z.object({ app_id: z.string().optional().catch(undefined), user: entity.optional().catch(undefined) })
+const origin = z.object({
+  api_app_id: z.string().optional().catch(undefined),
+  authorizations: z.array(z.object({ user_id: z.string(), is_bot: z.boolean() })).catch([]),
+  event: author.extend({
+    message: author.optional().catch(undefined),
+    previous_message: author.optional().catch(undefined),
+  }),
+})
+// Slack's Bolt SDK also keeps these, because they report the app joining or leaving a channel.
+const membershipEvents = new Set(['member_joined_channel', 'member_left_channel'])
+
+/** Muse's replies must not wake it again. Posts under a custom name have no user ID, so also compare the app ID. */
+function isOwnEvent(json: unknown, type: string): boolean {
+  const parsed = origin.safeParse(json)
+  if (!parsed.success || membershipEvents.has(type)) return false
+  const { api_app_id, authorizations, event } = parsed.data
+  const botUsers = authorizations.filter(({ is_bot }) => is_bot).map(({ user_id }) => user_id)
+  return [event, event.message, event.previous_message].some((source) => {
+    const user = typeof source?.user === 'string' ? source.user : source?.user?.id
+    return (!!api_app_id && source?.app_id === api_app_id) || (!!user && botUsers.includes(user))
+  })
+}
 
 function summarize({ team_id, event }: z.infer<typeof eventCallback>): string {
   const fields = { team_id, ...event }
@@ -94,8 +128,10 @@ export async function slack(
     ? JSON.stringify([team_id, channel, ts])
     : undefined
   const creation = event.type === 'app_mention' || (event.type === 'message' && creationSubtypes.has(event.subtype))
+  const retractedMessageIds = deleted && messageKey ? [messageKey] : undefined
+  if (isOwnEvent(json, event.type)) return { retractedMessageIds, response }
   return {
-    retractedMessageIds: deleted && messageKey ? [messageKey] : undefined,
+    retractedMessageIds,
     events: [{
       key: event_id,
       coalesceKey: creation && team_id ? messageKey : undefined,
