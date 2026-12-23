@@ -235,3 +235,83 @@ test('Slack overlapping subscriptions queue one creation under either callback o
     assert.deepEqual(queued.map(row => JSON.parse(row.text).ts), ['1234.000000', '1234.000001'])
   }
 })
+
+test('Slack ignores events caused by the app itself', async (t) => {
+  const worker = await startConfiguredWorker(undefined, secrets)
+  t.after(() => worker.close())
+  const inChannel = { type: 'message', channel: 'C1' }
+  const own = { app_id: 'A1', bot_id: 'B1' }
+  const events: Record<string, object> = {
+    'own-post': { ...inChannel, ...own, user: 'UBOT', ts: '1.1', text: 'done' },
+    'own-custom-name': { ...inChannel, ...own, subtype: 'bot_message', ts: '1.2', text: 'done' },
+    'own-mention': { ...own, type: 'app_mention', channel: 'C1', ts: '1.3', text: '<@UBOT>' },
+    'own-reaction': { type: 'reaction_added', user: 'UBOT', reaction: 'eyes', item: { type: 'message', channel: 'C1', ts: '1.0' } },
+    'own-edit': { ...inChannel, subtype: 'message_changed', ts: '1.4', message: { ...own, ts: '1.1', text: 'edited' } },
+    'own-null-user': { ...inChannel, ...own, user: null, ts: '1.9', text: 'done' },
+    'own-deletion': { ...inChannel, subtype: 'message_deleted', deleted_ts: '1.1', ts: '1.5', previous_message: { ...own, ts: '1.1' } },
+    'other-app': { ...inChannel, app_id: 'A2', bot_id: 'B2', subtype: 'bot_message', ts: '1.6', text: 'build failed' },
+    person: { ...inChannel, user: 'U1', ts: '1.7', text: 'hello' },
+    installer: { ...inChannel, user: 'UINSTALLER', ts: '1.8', text: 'hello' },
+    joined: { type: 'member_joined_channel', channel: 'C1', user: 'UBOT' },
+  }
+  const authorizations = [{ user_id: 'UINSTALLER', is_bot: false }, { user_id: 'UBOT', is_bot: true }]
+  for (const [event_id, event] of Object.entries(events)) {
+    const body = JSON.stringify({ type: 'event_callback', team_id: 'T1', api_app_id: 'A1', authorizations, event_id, event })
+    assert.equal((await post(worker.url, 'slack', body, slackHeaders(body))).status, 200)
+  }
+  assert.deepEqual((await worker.storedEvents()).map(({ key }) => key), ['other-app', 'person', 'installer', 'joined'])
+})
+
+test('Slack retracts a queued post when its deletion is reported as an own event', async (t) => {
+  const worker = await startConfiguredWorker(undefined, secrets)
+  t.after(() => worker.close())
+  const channel = 'C1'
+  for (const [event_id, event] of Object.entries({
+    // Without app_id, a post is queued. Its deletion can still identify the app.
+    post: { type: 'message', subtype: 'bot_message', bot_id: 'B1', channel, ts: '1.1', text: 'done' },
+    deletion: { type: 'message', subtype: 'message_deleted', channel, deleted_ts: '1.1', ts: '1.2', previous_message: { app_id: 'A1', ts: '1.1' } },
+  })) {
+    const body = JSON.stringify({ type: 'event_callback', team_id: 'T1', api_app_id: 'A1', event_id, event })
+    assert.equal((await post(worker.url, 'slack', body, slackHeaders(body))).status, 200)
+  }
+  assert.deepEqual((await worker.storedEvents()).map(({ key, state }) => [key, state]), [['post', 'suppressed']])
+})
+
+test('Slack includes the thread and file references without private URLs', async (t) => {
+  const worker = await startConfiguredWorker(undefined, secrets)
+  t.after(() => worker.close())
+  const body = JSON.stringify({
+    type: 'event_callback', team_id: 'T1', event_id: 'Ev1',
+    event: {
+      type: 'message', subtype: 'file_share', channel: 'C1', user: 'U1', ts: '1.2', thread_ts: '1.1', text: 'see this',
+      files: [{ id: 'F1', name: 'plan.png', mimetype: 'image/png', url_private: 'https://files.test/private-url' }],
+    },
+  })
+  assert.equal((await post(worker.url, 'slack', body, slackHeaders(body))).status, 200)
+  const [{ text }] = await worker.storedEvents()
+  assert.doesNotMatch(text, /private-url/)
+  const summary = JSON.parse(text)
+  assert.equal(summary.thread_ts, '1.1')
+  assert.deepEqual(summary.files, [{ id: 'F1', name: 'plan.png', mimetype: 'image/png' }])
+})
+
+test('Slack keeps thread and file references on edits, caps files and tolerates malformed fields', async (t) => {
+  const worker = await startConfiguredWorker(undefined, secrets)
+  t.after(() => worker.close())
+  const files = Array.from({ length: 1000 }, (_, n) => ({ id: 'F' + n }))
+  const base = { type: 'message', channel: 'C1', user: 'U1' }
+  for (const [event_id, event] of Object.entries({
+    edit: { ...base, subtype: 'message_changed', ts: '1.3', message: { ts: '1.2', thread_ts: '1.1', text: 'edited', files: files.slice(0, 1) } },
+    many: { ...base, ts: '1.4', text: 'files', files },
+    malformed: { ...base, ts: '1.5', text: 'hello', thread_ts: 5, files: [{ name: 'no id' }] },
+  })) {
+    const body = JSON.stringify({ type: 'event_callback', team_id: 'T1', event_id, event })
+    assert.equal((await post(worker.url, 'slack', body, slackHeaders(body))).status, 200)
+  }
+  const [edit, many, malformed] = (await worker.storedEvents()).map(({ text }) => JSON.parse(text))
+  assert.equal(edit.message.thread_ts, '1.1')
+  assert.deepEqual(edit.message.files, [{ id: 'F0' }])
+  assert.deepEqual(many.files, files.slice(0, 20))
+  assert.equal(malformed.text, 'hello')
+  assert.equal(malformed.files, undefined)
+})
